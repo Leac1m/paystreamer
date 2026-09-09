@@ -47,7 +47,6 @@ export interface ProcessDuePaymentArguments {
     scheduler: RawTransactionArgument<string>;
     platform: RawTransactionArgument<string>;
     account: RawTransactionArgument<string>;
-    policyLimiters: TransactionArgument;
 }
 export interface ProcessDuePaymentOptions {
     package?: string;
@@ -55,8 +54,7 @@ export interface ProcessDuePaymentOptions {
         registry: RawTransactionArgument<string>,
         scheduler: RawTransactionArgument<string>,
         platform: RawTransactionArgument<string>,
-        account: RawTransactionArgument<string>,
-        policyLimiters: TransactionArgument
+        account: RawTransactionArgument<string>
     ];
     typeArguments: [
         string
@@ -84,10 +82,9 @@ export function processDuePayment(options: ProcessDuePaymentOptions) {
         null,
         null,
         null,
-        null,
         '0x2::clock::Clock'
     ] satisfies (string | null)[];
-    const parameterNames = ["registry", "scheduler", "platform", "account", "policyLimiters"];
+    const parameterNames = ["registry", "scheduler", "platform", "account"];
     return (tx: Transaction) => tx.moveCall({
         package: packageAddress,
         module: 'scheduler',
@@ -100,7 +97,6 @@ export interface WithdrawForRouteArguments {
     Scheduler: RawTransactionArgument<string>;
     platform: RawTransactionArgument<string>;
     account: RawTransactionArgument<string>;
-    policyLimiters: TransactionArgument;
     maxSpend: RawTransactionArgument<number | bigint>;
 }
 export interface WithdrawForRouteOptions {
@@ -109,7 +105,6 @@ export interface WithdrawForRouteOptions {
         Scheduler: RawTransactionArgument<string>,
         platform: RawTransactionArgument<string>,
         account: RawTransactionArgument<string>,
-        policyLimiters: TransactionArgument,
         maxSpend: RawTransactionArgument<number | bigint>
     ];
     typeArguments: [
@@ -119,7 +114,8 @@ export interface WithdrawForRouteOptions {
 }
 /**
  * Step 1 of a routed payment. The scheduler withdraws `max_spend` of `FundingCoin`
- * to perform an off-chain or DEX swap into `PlatformCoin`.
+ * into the returned potato's escrow, to perform an off-chain or DEX swap into
+ * `PlatformCoin` via `extract_for_swap`.
  */
 export function withdrawForRoute(options: WithdrawForRouteOptions) {
     const packageAddress = options.package ?? '@local-pkg/subscriptions';
@@ -127,15 +123,88 @@ export function withdrawForRoute(options: WithdrawForRouteOptions) {
         null,
         null,
         null,
-        null,
         '0x2::clock::Clock',
         'u64'
     ] satisfies (string | null)[];
-    const parameterNames = ["Scheduler", "platform", "account", "policyLimiters", "maxSpend"];
+    const parameterNames = ["Scheduler", "platform", "account", "maxSpend"];
     return (tx: Transaction) => tx.moveCall({
         package: packageAddress,
         module: 'scheduler',
         function: 'withdraw_for_route',
+        arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
+        typeArguments: options.typeArguments
+    });
+}
+export interface ExtractForSwapArguments {
+    Scheduler: RawTransactionArgument<string>;
+    potato: TransactionArgument;
+    amount: RawTransactionArgument<number | bigint>;
+}
+export interface ExtractForSwapOptions {
+    package?: string;
+    arguments: ExtractForSwapArguments | [
+        Scheduler: RawTransactionArgument<string>,
+        potato: TransactionArgument,
+        amount: RawTransactionArgument<number | bigint>
+    ];
+    typeArguments: [
+        string,
+        string
+    ];
+}
+/**
+ * Pulls `amount` of `FundingCoin` out of the potato's escrow as a spendable
+ * `Coin`, to feed to a DEX/swap step. See `payment::extract_for_swap`.
+ */
+export function extractForSwap(options: ExtractForSwapOptions) {
+    const packageAddress = options.package ?? '@local-pkg/subscriptions';
+    const argumentsTypes = [
+        null,
+        null,
+        'u64'
+    ] satisfies (string | null)[];
+    const parameterNames = ["Scheduler", "potato", "amount"];
+    return (tx: Transaction) => tx.moveCall({
+        package: packageAddress,
+        module: 'scheduler',
+        function: 'extract_for_swap',
+        arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
+        typeArguments: options.typeArguments
+    });
+}
+export interface RefundToPotatoArguments {
+    Scheduler: RawTransactionArgument<string>;
+    potato: TransactionArgument;
+    refund: RawTransactionArgument<string>;
+}
+export interface RefundToPotatoOptions {
+    package?: string;
+    arguments: RefundToPotatoArguments | [
+        Scheduler: RawTransactionArgument<string>,
+        potato: TransactionArgument,
+        refund: RawTransactionArgument<string>
+    ];
+    typeArguments: [
+        string,
+        string
+    ];
+}
+/**
+ * Returns unspent swap proceeds back into the potato's escrow. See
+ * `payment::refund_to_potato`.
+ */
+export function refundToPotato(options: RefundToPotatoOptions) {
+    const packageAddress = options.package ?? '@local-pkg/subscriptions';
+    const argumentsTypes = [
+        null,
+        null,
+        null
+    ] satisfies (string | null)[];
+    const parameterNames = ["Scheduler", "potato", "refund"];
+    return (tx: Transaction) => tx.moveCall({
+        package: packageAddress,
+        module: 'scheduler',
+        function: 'refund_to_potato',
         arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
         typeArguments: options.typeArguments
     });
@@ -147,7 +216,6 @@ export interface ProcessRoutedPaymentArguments {
     platform: RawTransactionArgument<string>;
     account: RawTransactionArgument<string>;
     coin: RawTransactionArgument<string>;
-    change: RawTransactionArgument<string>;
 }
 export interface ProcessRoutedPaymentOptions {
     package?: string;
@@ -157,8 +225,7 @@ export interface ProcessRoutedPaymentOptions {
         potato: TransactionArgument,
         platform: RawTransactionArgument<string>,
         account: RawTransactionArgument<string>,
-        coin: RawTransactionArgument<string>,
-        change: RawTransactionArgument<string>
+        coin: RawTransactionArgument<string>
     ];
     typeArguments: [
         string,
@@ -167,8 +234,9 @@ export interface ProcessRoutedPaymentOptions {
 }
 /**
  * Step 2 of a routed payment. The scheduler consumes the `RoutingPotato` and
- * settles the payment by providing the `Coin<PlatformCoin>` and returning any
- * unspent `FundingCoin` change.
+ * settles the payment by providing the `Coin<PlatformCoin>` — any `FundingCoin`
+ * value still in the potato's escrow (whatever wasn't pulled via
+ * `extract_for_swap`) is refunded to the account automatically.
  */
 export function processRoutedPayment(options: ProcessRoutedPaymentOptions) {
     const packageAddress = options.package ?? '@local-pkg/subscriptions';
@@ -179,10 +247,9 @@ export function processRoutedPayment(options: ProcessRoutedPaymentOptions) {
         null,
         null,
         null,
-        null,
         '0x2::clock::Clock'
     ] satisfies (string | null)[];
-    const parameterNames = ["registry", "scheduler", "potato", "platform", "account", "coin", "change"];
+    const parameterNames = ["registry", "scheduler", "potato", "platform", "account", "coin"];
     return (tx: Transaction) => tx.moveCall({
         package: packageAddress,
         module: 'scheduler',

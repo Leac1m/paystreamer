@@ -33,13 +33,11 @@ export const ALLOWED_TARGETS = [
   `${PACKAGE_ID}::account::resume_subscription`,
   `${PACKAGE_ID}::account::cancel_subscription`,
 
-  // policies module
-  `${PACKAGE_ID}::policies::empty_limiters`,
-  `${PACKAGE_ID}::policies::ensure_initialized`,
-
   // scheduler module
   `${PACKAGE_ID}::scheduler::process_due_payment`,
   `${PACKAGE_ID}::scheduler::withdraw_for_route`,
+  `${PACKAGE_ID}::scheduler::extract_for_swap`,
+  `${PACKAGE_ID}::scheduler::refund_to_potato`,
   `${PACKAGE_ID}::scheduler::process_routed_payment`,
 
   // platform module
@@ -52,10 +50,63 @@ export const ALLOWED_TARGETS = [
   `${PACKAGE_ID}::platform::cancel_treasury_change`,
 ];
 
+// PTB command kinds the sponsor will ever build/sign for. `Publish` and
+// `Upgrade` are never legitimate here and are rejected by omission.
+// `SplitCoins`/`MergeCoins`/`TransferObjects`/`MakeMoveVec` are legitimate
+// (e.g. `buildCreateAccountTx`'s SUI-deposit path does
+// `tx.splitCoins(tx.gas, ...)` then feeds the result into an allowlisted
+// `deposit` moveCall) but are taint-tracked below so a value derived from
+// `GasCoin` can never reach `TransferObjects`.
+const ALLOWED_COMMAND_KINDS = new Set([
+  'MoveCall',
+  'SplitCoins',
+  'MergeCoins',
+  'TransferObjects',
+  'MakeMoveVec',
+]);
+
+type PtbArgument = { $kind?: string; Input?: number; Result?: number; NestedResult?: [number, number] };
+
+/** A stable string key identifying one PTB argument/value reference. */
+function argumentKey(arg: PtbArgument): string {
+  switch (arg.$kind) {
+    case 'GasCoin':
+      return 'GasCoin';
+    case 'Input':
+      return `Input:${arg.Input}`;
+    case 'Result':
+      return `Result:${arg.Result}`;
+    case 'NestedResult':
+      return `NestedResult:${arg.NestedResult?.[0]}.${arg.NestedResult?.[1]}`;
+    default:
+      // Unrecognized argument shape — treat conservatively as its own
+      // unique, never-matching key rather than throwing, so a genuinely
+      // novel argument kind can't silently bypass taint tracking by
+      // colliding with a real key.
+      return `Unknown:${JSON.stringify(arg)}`;
+  }
+}
+
 /**
- * Validates that all Move call targets in the transaction are in ALLOWED_TARGETS.
+ * Validates the full PTB command graph, not just `MoveCall` targets.
+ *
+ * Once the sponsor calls `setGasOwner`/`setGasPayment` (see
+ * `prepareTransaction` in service.ts), `GasCoin` in this PTB refers to the
+ * SPONSOR's own coin, not the caller's. The previous version of this
+ * function only rejected disallowed `MoveCall` targets — a PTB built
+ * entirely from `SplitCoins(GasCoin)` + `TransferObjects`, with no
+ * `MoveCall` at all, passed validation untouched and let any caller drain
+ * the sponsor's gas coin directly. This version rejects any command kind
+ * outside a fixed allowlist, and taint-tracks every value that traces back
+ * to `GasCoin` through `SplitCoins`/`MergeCoins`/`MakeMoveVec`, rejecting
+ * the transaction if a tainted value ever reaches `TransferObjects`.
+ * Legitimate flows that split `GasCoin` (e.g. a SUI-denominated deposit)
+ * always feed the split coin into an allowlisted `deposit` moveCall, never
+ * straight to `TransferObjects`, so this doesn't affect them.
+ *
  * @param transaction The Transaction object to validate
- * @throws Error if any Move call target is not in ALLOWED_TARGETS
+ * @throws Error if any command kind is disallowed, any Move call target is
+ *   not in ALLOWED_TARGETS, or a gas-derived value reaches `TransferObjects`.
  */
 export function validateMoveCalls(transaction: Transaction): void {
   // getData() is the public, documented snapshot API. The previous version
@@ -66,13 +117,58 @@ export function validateMoveCalls(transaction: Transaction): void {
   // *any* Move function regardless of ALLOWED_TARGETS.
   const commands = transaction.getData().commands;
 
-  for (const command of commands) {
-    if (command.$kind === 'MoveCall' && command.MoveCall) {
+  const tainted = new Set<string>(['GasCoin']);
+
+  for (let i = 0; i < commands.length; i++) {
+    const command: any = commands[i];
+    const kind = command.$kind;
+
+    if (!kind || !ALLOWED_COMMAND_KINDS.has(kind)) {
+      throw new Error(`PTB command kind "${kind}" is not allowed`);
+    }
+
+    if (kind === 'MoveCall' && command.MoveCall) {
       const { package: pkg, module, function: fn } = command.MoveCall;
       const target = `${pkg}::${module}::${fn}`;
 
       if (!ALLOWED_TARGETS.includes(target)) {
         throw new Error(`Move call target "${target}" is not in ALLOWED_TARGETS`);
+      }
+      // A MoveCall consumes its arguments into an opaque Move value —
+      // none of our allowlisted functions return something derived from
+      // gas, so taint doesn't propagate through a MoveCall's results.
+    } else if (kind === 'SplitCoins' && command.SplitCoins) {
+      const { coin, amounts } = command.SplitCoins;
+      if (tainted.has(argumentKey(coin))) {
+        // Every output of splitting a tainted coin is itself tainted.
+        // Addressed as NestedResult[i, j] (j = index into `amounts`) when
+        // used elsewhere in the PTB; also mark the bare Result form some
+        // SDK call sites use for a single-output split.
+        (amounts ?? []).forEach((_: unknown, j: number) => tainted.add(`NestedResult:${i}.${j}`));
+        tainted.add(`Result:${i}`);
+      }
+    } else if (kind === 'MergeCoins' && command.MergeCoins) {
+      const { destination, sources } = command.MergeCoins;
+      const incomingTaint =
+        tainted.has(argumentKey(destination)) ||
+        (sources ?? []).some((s: PtbArgument) => tainted.has(argumentKey(s)));
+      if (incomingTaint) {
+        // MergeCoins has no output argument — it mutates `destination` in
+        // place, so mark the destination reference itself tainted (gas
+        // value has flowed into whatever object that reference names).
+        tainted.add(argumentKey(destination));
+      }
+    } else if (kind === 'MakeMoveVec' && command.MakeMoveVec) {
+      const elements = command.MakeMoveVec.elements ?? command.MakeMoveVec.objects ?? [];
+      if (elements.some((e: PtbArgument) => tainted.has(argumentKey(e)))) {
+        tainted.add(`Result:${i}`);
+      }
+    } else if (kind === 'TransferObjects' && command.TransferObjects) {
+      const { objects } = command.TransferObjects;
+      for (const obj of objects ?? []) {
+        if (tainted.has(argumentKey(obj))) {
+          throw new Error('PTB transfers a value derived from GasCoin — rejected');
+        }
       }
     }
   }

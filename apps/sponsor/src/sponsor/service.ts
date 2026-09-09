@@ -1,6 +1,7 @@
 import { Transaction } from '@mysten/sui/transactions';
 import { client, getSponsorKeypair, getSponsorAddress } from '../lib/sui.js';
 import { validateMoveCalls } from './validation.js';
+import { registerPrepared, consumePrepared } from './preparedTransactions.js';
 
 export interface PrepareRequest {
   transaction: string;
@@ -9,10 +10,12 @@ export interface PrepareRequest {
 
 export interface PrepareResponse {
   bytes: string;
+  token: string;
 }
 
 export interface ExecuteRequest {
   bytes: string;
+  token: string;
   userSignature: string;
   userAddress: string;
 }
@@ -79,11 +82,15 @@ export async function prepareTransaction(
 
   // Build the transaction with sponsor's gas
   const builtTx = await transaction.build({ client });
+  const bytes = Buffer.from(builtTx).toString('base64');
 
-  // Return base64 encoded bytes
-  return {
-    bytes: Buffer.from(builtTx).toString('base64'),
-  };
+  // Bind these exact bytes to a single-use token for `/execute` — see
+  // preparedTransactions.ts. Without this, `/execute` had no way to tell
+  // a validated, sponsor-built transaction apart from arbitrary bytes an
+  // attacker crafted themselves, bypassing `validateMoveCalls` entirely.
+  const token = registerPrepared(bytes, userAddress);
+
+  return { bytes, token };
 }
 
 /**
@@ -93,7 +100,15 @@ export async function prepareTransaction(
 export async function executeTransaction(
   request: ExecuteRequest
 ): Promise<ExecuteResponse> {
-  const { bytes: bytesBase64, userSignature, userAddress } = request;
+  const { bytes: bytesBase64, token, userSignature, userAddress } = request;
+
+  const check = consumePrepared(token, bytesBase64, userAddress);
+  if (!check.ok) {
+    throw {
+      error: check.reason,
+      code: 'VALIDATION_ERROR' as const,
+    };
+  }
 
   // Decode the transaction bytes
   const transactionBytes = Buffer.from(bytesBase64, 'base64');

@@ -348,6 +348,7 @@ export default function SubscribePage() {
             setSelectedTierParams(null);
           }}
           platformId={platformId!}
+          platformInitVersion={platformJson?.initialSharedVersion ?? 0}
           tierIndex={selectedTierParams.index}
           tierAmount={selectedTierParams.amount}
           tierFrequencyMs={selectedTierParams.frequencyMs}

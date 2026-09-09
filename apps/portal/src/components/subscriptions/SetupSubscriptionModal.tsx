@@ -22,6 +22,14 @@ interface SetupSubscriptionModalProps {
   isOpen: boolean;
   onClose: () => void;
   platformId: string;
+  /**
+   * The platform's on-chain shared-object version. `create_subscription`
+   * now takes a live `&Platform` reference (it derives the tier's
+   * amount/frequency/denomination from the platform itself instead of
+   * trusting caller-supplied numbers), so building the transaction needs
+   * this in addition to `platformId`.
+   */
+  platformInitVersion: number;
   tierIndex: number;
   tierAmount: bigint;
   tierFrequencyMs: bigint;
@@ -36,6 +44,7 @@ export function SetupSubscriptionModal({
   isOpen,
   onClose,
   platformId,
+  platformInitVersion,
   tierIndex,
   tierAmount,
   tierFrequencyMs,
@@ -139,9 +148,8 @@ export function SetupSubscriptionModal({
         clockId: CLOCK_OBJECT_ID,
         denomination: PUSD_TYPE_ARG,
         platformId,
+        platformInitVersion,
         tierIndex,
-        tierAmount,
-        tierFrequencyMs,
         accountId,
         accountCapId,
         depositAmount: depositMist,

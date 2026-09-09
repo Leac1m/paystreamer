@@ -20,14 +20,15 @@
 #[allow(lint(share_owned))]
 module subscriptions::payment {
     use sui::object;
-    use sui::balance;
+    use sui::balance::{Self, Balance};
     use sui::event;
     use sui::tx_context::TxContext;
     use sui::clock::Clock;
     use sui::coin::{Self, Coin};
+    use std::type_name;
     use subscriptions::account::{Self, SubscriptionAccount, can_bill, record_payment, record_failed_payment};
-    
-    use subscriptions::policies::{Self, PolicyLimiters, PolicyFailure};
+
+    use subscriptions::policies::{Self, PolicyFailure};
     use subscriptions::platform::{Self, Platform};
 
     // === Errors ===
@@ -59,6 +60,19 @@ module subscriptions::payment {
 
     /// The provided `RoutingPotato` is invalid for this payment settlement.
     const EInvalidPotato: u64 = 0x09007;
+
+    /// `withdraw_for_route` was called with `FundingCoin == PlatformCoin`.
+    /// A same-currency route needs no swap and no `RoutingPotato` — use
+    /// `process_due_payment` instead. Rejecting this closes the
+    /// zero-cost variant of the routed-payment theft: with no real
+    /// currency conversion in play, nothing distinguishes an honest
+    /// "swap" from splitting the withdrawn coin and pocketing the rest.
+    const ESameCoinType: u64 = 0x09008;
+
+    /// The `RoutingPotato`'s captured subscription nonce no longer
+    /// matches the account's live nonce — another route for the same
+    /// billing cycle has already settled (or the subscription changed).
+    const EStaleNonce: u64 = 0x09009;
 
     // === Events ===
 
@@ -96,10 +110,26 @@ module subscriptions::payment {
     // === Routing Potato ===
 
     /// A Hot Potato ensuring a withdrawn routed payment is settled in the same transaction.
+    ///
+    /// `escrowed` holds whatever of the withdrawn `max_spend` hasn't
+    /// been pulled out via `extract_for_swap` yet. This is the fix for
+    /// the fund-theft finding: the withdrawn value never becomes a
+    /// free-floating `Coin` the caller can walk away with a "change"
+    /// lie about — it stays inside the potato until either
+    /// `extract_for_swap` explicitly removes it (for the swap) or
+    /// settlement auto-returns whatever remains. Conservation is
+    /// structural, not caller-asserted.
+    ///
+    /// `subscription_nonce` is captured at open time and re-checked at
+    /// settlement so that opening two potatoes for one due cycle can't
+    /// both settle — the first settlement bumps the nonce (via
+    /// `record_payment`), invalidating every other open potato.
     public struct RoutingPotato<phantom FundingCoin, phantom PlatformCoin> {
         account_id: ID,
         platform_id: ID,
         amount_needed: u64,
+        subscription_nonce: u64,
+        escrowed: Balance<FundingCoin>,
     }
 
     // === process_due_payment ===
@@ -127,7 +157,6 @@ module subscriptions::payment {
         registry: &subscriptions::registry::Registry,
         platform: &mut Platform,
         account: &mut SubscriptionAccount<T>,
-        policy_limiters: &mut PolicyLimiters,
         clock: &Clock,
         ctx: &mut TxContext,
     ) {
@@ -163,10 +192,25 @@ module subscriptions::payment {
             return
         };
 
-        // 4. two-pass policy evaluation.
+        // 4. two-pass policy evaluation. Read the `PolicySet` fields and
+        // live balance first (immutable borrows, each ended by the time
+        // it's consumed) before taking the account's `limiters_mut`
+        // (the one mutable borrow) — `evaluate` needs both an
+        // account-derived value and a `&mut` into the account in the
+        // same call, which Move's borrow checker only allows if the
+        // immutable reads are fully resolved first.
+        let per_tx_max = account::policy_per_tx_max(account::policies(account));
+        let monthly_max = account::policy_monthly_max(account::policies(account));
+        let min_balance = account::policy_min_balance(account::policies(account));
+        let frequency_min_ms = account::policy_frequency_min_ms(account::policies(account));
+        let bal = account::balance(account);
         let (allowed, failures) = policies::evaluate(
-            account,
-            policy_limiters,
+            per_tx_max,
+            monthly_max,
+            min_balance,
+            frequency_min_ms,
+            bal,
+            account::limiters_mut(account),
             amount,
             clock,
         );
@@ -223,18 +267,34 @@ module subscriptions::payment {
 
     // === Routed Payments ===
 
-    /// Withdraws a `max_spend` of `FundingCoin` from the user's account to swap it
-    /// into `PlatformCoin` off-chain or via a DEX. The user's policies are evaluated
-    /// against `max_spend` to protect them from bad exchange rates (slippage limits).
-    /// Returns a Hot Potato that must be settled via `process_routed_payment`.
+    /// Withdraws a `max_spend` of `FundingCoin` from the user's account into
+    /// the returned `RoutingPotato`'s escrow, to be swapped into
+    /// `PlatformCoin` off-chain or via a DEX (see `extract_for_swap` /
+    /// `refund_to_potato`). The user's policies are evaluated against
+    /// `max_spend` to protect them from bad exchange rates (slippage
+    /// limits). Returns a Hot Potato that must be settled via
+    /// `process_routed_payment`.
+    ///
+    /// #### Aborts
+    /// - `ESameCoinType` if `FundingCoin == PlatformCoin` — a
+    ///   same-currency payment needs no swap and no escrow; it must go
+    ///   through `process_due_payment` instead. This closes the
+    ///   zero-cost variant of the routed-payment theft finding: with no
+    ///   real currency conversion in play, there is nothing to
+    ///   distinguish an honest "swap" from splitting the withdrawn coin
+    ///   and keeping the rest.
     public(package) fun withdraw_for_route<FundingCoin, PlatformCoin>(
         platform: &Platform,
         account: &mut SubscriptionAccount<FundingCoin>,
-        policy_limiters: &mut PolicyLimiters,
         clock: &Clock,
         max_spend: u64,
         ctx: &mut TxContext,
-    ): (Coin<FundingCoin>, RoutingPotato<FundingCoin, PlatformCoin>) {
+    ): RoutingPotato<FundingCoin, PlatformCoin> {
+        assert!(
+            type_name::with_original_ids<FundingCoin>() != type_name::with_original_ids<PlatformCoin>(),
+            ESameCoinType,
+        );
+
         let platform_id = object::id(platform);
         let account_id = object::id(account);
 
@@ -252,11 +312,21 @@ module subscriptions::payment {
 
         let amount_needed = account::tier_amount_via_sub(account, platform_id);
         assert!(amount_needed > 0, EZeroAmount);
+        let subscription_nonce = account::subscription_nonce(account, platform_id);
 
         // 2. two-pass policy evaluation against `max_spend`.
+        let per_tx_max = account::policy_per_tx_max(account::policies(account));
+        let monthly_max = account::policy_monthly_max(account::policies(account));
+        let min_balance = account::policy_min_balance(account::policies(account));
+        let frequency_min_ms = account::policy_frequency_min_ms(account::policies(account));
+        let bal = account::balance(account);
         let (allowed, _failures) = policies::evaluate(
-            account,
-            policy_limiters,
+            per_tx_max,
+            monthly_max,
+            min_balance,
+            frequency_min_ms,
+            bal,
+            account::limiters_mut(account),
             max_spend,
             clock,
         );
@@ -272,44 +342,79 @@ module subscriptions::payment {
             abort EPolicyViolation
         };
 
-        // 3. Withdraw the max_spend to allow the scheduler to perform the swap
-        let withdrawn_coin = account::internal_withdraw<FundingCoin>(account, max_spend, ctx);
+        // 3. Withdraw the max_spend into the potato's escrow. Nothing is
+        // handed to the caller directly — see `extract_for_swap`.
+        let escrowed = account::internal_withdraw<FundingCoin>(account, max_spend, ctx).into_balance();
 
-        let potato = RoutingPotato<FundingCoin, PlatformCoin> {
+        RoutingPotato<FundingCoin, PlatformCoin> {
             account_id,
             platform_id,
             amount_needed,
-        };
+            subscription_nonce,
+            escrowed,
+        }
+    }
 
-        (withdrawn_coin, potato)
+    /// Pulls `amount` of `FundingCoin` out of the potato's escrow as a
+    /// spendable `Coin`, for the PTB to feed to a DEX/swap step. Can be
+    /// called any number of times before settlement, bounded by
+    /// whatever remains in escrow — `balance::split` aborts on
+    /// insufficient value, so there's no separate cap to enforce here.
+    public(package) fun extract_for_swap<FundingCoin, PlatformCoin>(
+        potato: &mut RoutingPotato<FundingCoin, PlatformCoin>,
+        amount: u64,
+        ctx: &mut TxContext,
+    ): Coin<FundingCoin> {
+        coin::from_balance(potato.escrowed.split(amount), ctx)
+    }
+
+    /// Returns unspent swap proceeds (e.g. a DEX's leftover input on a
+    /// partial fill) back into the potato's escrow, so they flow back to
+    /// the account as change at settlement instead of being stranded
+    /// with the caller.
+    public(package) fun refund_to_potato<FundingCoin, PlatformCoin>(
+        potato: &mut RoutingPotato<FundingCoin, PlatformCoin>,
+        refund: Coin<FundingCoin>,
+    ) {
+        balance::join(&mut potato.escrowed, refund.into_balance());
     }
 
     /// Settles the routed payment by consuming the Hot Potato. Verifies the exact
     /// `amount_needed` in `PlatformCoin` was provided, processes the fee distribution,
-    /// and refunds any unspent `FundingCoin` change back to the user's account.
+    /// and refunds whatever `FundingCoin` value remains in escrow back to the
+    /// user's account — never a caller-supplied "change" argument.
+    ///
+    /// #### Aborts
+    /// - `EInvalidPotato` if the potato doesn't match `account`/`platform`.
+    /// - `EStaleNonce` if the subscription's nonce has advanced since the
+    ///   potato was opened — another route for this billing cycle already
+    ///   settled (the first settlement bumps the nonce via `record_payment`,
+    ///   invalidating every other open potato for the same cycle).
     public(package) fun process_routed_payment<FundingCoin, PlatformCoin>(
         potato: RoutingPotato<FundingCoin, PlatformCoin>,
         registry: &subscriptions::registry::Registry,
         platform: &mut Platform,
         account: &mut SubscriptionAccount<FundingCoin>,
         coin: Coin<PlatformCoin>,
-        mut change: Coin<FundingCoin>,
         clock: &Clock,
         ctx: &mut TxContext,
     ) {
-        let RoutingPotato { account_id, platform_id, amount_needed } = potato;
-        
+        let RoutingPotato { account_id, platform_id, amount_needed, subscription_nonce, escrowed } = potato;
+
         assert!(account_id == object::id(account), EInvalidPotato);
         assert!(platform_id == object::id(platform), EInvalidPotato);
-        
+        assert!(account::subscription_nonce(account, platform_id) == subscription_nonce, EStaleNonce);
+
         let amount_provided = coin.value();
         assert!(amount_provided == amount_needed, EZeroAmount); // Require exact payment
 
-        // 1. Refund the change
-        if (change.value() > 0) {
-            account::deposit(account, change, ctx);
+        // 1. Refund whatever remains in escrow — structural, not
+        // caller-asserted: this is exactly what wasn't pulled out via
+        // `extract_for_swap`.
+        if (escrowed.value() > 0) {
+            account::deposit(account, coin::from_balance(escrowed, ctx), ctx);
         } else {
-            change.destroy_zero();
+            balance::destroy_zero(escrowed);
         };
 
         // 2. Distribute fees

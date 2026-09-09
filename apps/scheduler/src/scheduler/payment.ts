@@ -40,17 +40,10 @@ export async function processDuePayments(subscriptions: DiscoveredSubscription[]
       console.log(`[Payment] Processing for Account: ${sub.accountId}`);
       const tx = new Transaction();
 
-      const limiters = tx.moveCall({
-        target: `${PACKAGE_ID}::policies::empty_limiters`,
-        arguments: [tx.object(CLOCK_OBJECT_ID)],
-      });
-
-      tx.moveCall({
-        target: `${PACKAGE_ID}::policies::ensure_initialized`,
-        typeArguments: [sub.denomination],
-        arguments: [tx.object(sub.accountId), limiters, tx.object(CLOCK_OBJECT_ID)],
-      });
-
+      // Rate-limiter state now lives on the account itself (persisted
+      // across transactions, initialized automatically by `create_account`),
+      // so there's no more `policies::empty_limiters`/`ensure_initialized`
+      // dance to build and thread through here.
       tx.moveCall({
         target: `${PACKAGE_ID}::scheduler::process_due_payment`,
         typeArguments: [sub.denomination],
@@ -59,7 +52,6 @@ export async function processDuePayments(subscriptions: DiscoveredSubscription[]
           tx.object(PAYMENT_SCHEDULER_ID),
           tx.object(sub.platformId),
           tx.object(sub.accountId),
-          limiters,
           tx.object(CLOCK_OBJECT_ID),
         ],
       });

@@ -27,6 +27,7 @@
 
 import { MoveStruct } from '../utils/index.js';
 import { bcs } from '@mysten/sui/bcs';
+import * as balance from './deps/sui/balance.js';
 const $moduleName = '@local-pkg/subscriptions::payment';
 export const PaymentProcessed = new MoveStruct({ name: `${$moduleName}::PaymentProcessed`, fields: {
         account_id: bcs.Address,
@@ -49,5 +50,7 @@ export const PaymentFailed = new MoveStruct({ name: `${$moduleName}::PaymentFail
 export const RoutingPotato = new MoveStruct({ name: `${$moduleName}::RoutingPotato<phantom FundingCoin, phantom PlatformCoin>`, fields: {
         account_id: bcs.Address,
         platform_id: bcs.Address,
-        amount_needed: bcs.u64()
+        amount_needed: bcs.u64(),
+        subscription_nonce: bcs.u64(),
+        escrowed: balance.Balance
     } });

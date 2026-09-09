@@ -74,7 +74,7 @@ export function useSponsoredTransaction() {
         throw new Error(error.error || "Failed to prepare transaction");
       }
 
-      const { bytes: preparedBytes } = await prepareResponse.json();
+      const { bytes: preparedBytes, token } = await prepareResponse.json();
 
       // Step 2: Frontend creates Transaction from prepared bytes and asks wallet to sign
       const txFromBytes = Transaction.from(preparedBytes);
@@ -82,12 +82,16 @@ export function useSponsoredTransaction() {
         transaction: txFromBytes,
       });
 
-      // Step 3: Frontend sends signed transaction to backend for execution
+      // Step 3: Frontend sends signed transaction to backend for execution.
+      // `token` binds this call to the exact `/prepare` response above —
+      // the sponsor rejects any bytes it didn't itself just prepare for
+      // this address.
       const executeResponse = await fetch(`${SPONSOR_API_URL}/execute`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           bytes: preparedBytes,
+          token,
           userSignature,
           userAddress: account.address,
         }),

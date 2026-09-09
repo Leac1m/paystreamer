@@ -2,13 +2,16 @@
 module subscriptions::account_tests {
     use subscriptions::account::{Self, AccountStatus, PolicySet, AccountCap};
     use subscriptions::subscription::{Self, Subscription};
+    use subscriptions::platform;
     use std::type_name;
+    use std::string;
     use sui::object;
     use sui::test_scenario as ts;
     use sui::clock;
     use sui::vec_map;
 
     public struct TEST_USDC has drop {}
+    public struct TEST_WAL has drop {}
 
 
 
@@ -89,7 +92,7 @@ module subscriptions::account_tests {
             500,
             60_000,
         );
-        account::update_policies<TEST_USDC>(&cap, &mut account, new_set);
+        account::update_policies<TEST_USDC>(&cap, &mut account, new_set, &clock);
 
         let p = account::policies(&account);
         assert!(account::policy_per_tx_max(p) == 1_000, 4);
@@ -223,5 +226,102 @@ module subscriptions::account_tests {
         assert!(account::policy_monthly_max(&p) == 20, 5);
         assert!(account::policy_min_balance(&p) == 30, 6);
         assert!(account::policy_frequency_min_ms(&p) == 40, 7);
+    }
+
+    // === MEDIUM-01: tier-validated subscriptions ===
+    //
+    // `create_subscription` no longer accepts caller-supplied
+    // `tier_amount`/`tier_frequency_ms` — it derives them from a live
+    // `Platform` tier lookup (`validated_tier`), which must reject a
+    // missing tier, a deactivated tier, and a tier denominated in the
+    // wrong coin type.
+
+    #[test]
+    #[expected_failure(abort_code = 0x0100B)] // ETierNotFound
+    fun test_create_subscription_tier_not_found_fails() {
+        let mut sc = ts::begin(@0xA);
+        let clock = clock::create_for_testing(ts::ctx(&mut sc));
+
+        // No tiers created on `plat` — any tier_index is out of range.
+        let plat = platform::new_platform_for_testing(&clock, ts::ctx(&mut sc));
+
+        let (mut account, cap) = account::create_account<TEST_USDC>(
+            account::empty_policy_set(),
+            &clock,
+            ts::ctx(&mut sc),
+        );
+
+        account::create_subscription<TEST_USDC>(&cap, &mut account, &plat, 0, 3, &clock);
+
+        account::destroy_account_cap_for_testing(cap);
+        account::destroy_account_for_testing(account);
+        platform::destroy_for_testing(plat);
+        clock::destroy_for_testing(clock);
+        sc.end();
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x0100C)] // ETierInactive
+    fun test_create_subscription_inactive_tier_fails() {
+        let mut sc = ts::begin(@0xA);
+        let clock = clock::create_for_testing(ts::ctx(&mut sc));
+
+        let mut plat = platform::new_platform_for_testing(&clock, ts::ctx(&mut sc));
+        platform::create_tier(
+            &mut plat,
+            string::utf8(b"Tier0"),
+            100,
+            86_400_000,
+            type_name::with_original_ids<TEST_USDC>(),
+            ts::ctx(&mut sc),
+        );
+        platform::deactivate_tier_by_index(&mut plat, 0, ts::ctx(&mut sc));
+
+        let (mut account, cap) = account::create_account<TEST_USDC>(
+            account::empty_policy_set(),
+            &clock,
+            ts::ctx(&mut sc),
+        );
+
+        account::create_subscription<TEST_USDC>(&cap, &mut account, &plat, 0, 3, &clock);
+
+        account::destroy_account_cap_for_testing(cap);
+        account::destroy_account_for_testing(account);
+        platform::destroy_for_testing(plat);
+        clock::destroy_for_testing(clock);
+        sc.end();
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x0100D)] // EWrongDenomination
+    fun test_create_subscription_wrong_denomination_fails() {
+        let mut sc = ts::begin(@0xA);
+        let clock = clock::create_for_testing(ts::ctx(&mut sc));
+
+        // Tier denominated in TEST_WAL, but the account below is a
+        // SubscriptionAccount<TEST_USDC>.
+        let mut plat = platform::new_platform_for_testing(&clock, ts::ctx(&mut sc));
+        platform::create_tier(
+            &mut plat,
+            string::utf8(b"Tier0"),
+            100,
+            86_400_000,
+            type_name::with_original_ids<TEST_WAL>(),
+            ts::ctx(&mut sc),
+        );
+
+        let (mut account, cap) = account::create_account<TEST_USDC>(
+            account::empty_policy_set(),
+            &clock,
+            ts::ctx(&mut sc),
+        );
+
+        account::create_subscription<TEST_USDC>(&cap, &mut account, &plat, 0, 3, &clock);
+
+        account::destroy_account_cap_for_testing(cap);
+        account::destroy_account_for_testing(account);
+        platform::destroy_for_testing(plat);
+        clock::destroy_for_testing(clock);
+        sc.end();
     }
 }

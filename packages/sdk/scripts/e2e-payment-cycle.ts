@@ -619,10 +619,11 @@ async function main() {
         arguments: [
           tx.object(summary.ids.capId),
           sharedObjectMut(summary.ids.accountId!, ACCOUNT_INITIAL_VERSION)(tx),
-          tx.pure.id(summary.ids.platformId!),
+          // create_subscription now derives tier amount/frequency/denomination
+          // from a live &Platform reference instead of trusting caller-supplied
+          // numbers, so it needs the platform object, not just its ID.
+          sharedObjectMut(summary.ids.platformId!, PLATFORM_INITIAL_VERSION)(tx),
           tx.pure.u64(summary.ids.tierIndex ?? 0),
-          tx.pure.u64(TIER_AMOUNT),
-          tx.pure.u64(TIER_FREQUENCY_MS),
           tx.pure.u8(3),
           tx.object(CLOCK_OBJECT_ID),
         ],
@@ -639,11 +640,9 @@ async function main() {
           arguments: [
             tx.object(summary.ids.capId),
             sharedObjectMut(summary.ids.accountId!, ACCOUNT_INITIAL_VERSION)(tx),
-            tx.pure.id(summary.ids.platformId!),
+            sharedObjectMut(summary.ids.platformId!, PLATFORM_INITIAL_VERSION)(tx),
             tx.pure.u64(summary.ids.tierIndex ?? 0),
-            tx.pure.u64(TIER_AMOUNT),
-            tx.pure.u64(TIER_FREQUENCY_MS),
-          tx.pure.u8(3),
+            tx.pure.u8(3),
             tx.object(CLOCK_OBJECT_ID),
           ],
         });
@@ -658,19 +657,9 @@ async function main() {
   // ------------------------------------------------------------------
   {
     const tx = newTx(keypair);
-    const limiters = tx.moveCall({
-      target: `${PACKAGE_ID}::policies::empty_limiters`,
-      arguments: [tx.object(CLOCK_OBJECT_ID)],
-    });
-    tx.moveCall({
-      target: `${PACKAGE_ID}::policies::ensure_initialized`,
-      typeArguments: [PUSD_TYPE_ARG],
-      arguments: [
-        tx.object(summary.ids.accountId!),
-        limiters,
-        tx.object(CLOCK_OBJECT_ID),
-      ],
-    });
+    // Rate-limiter state now lives on the account itself (persisted across
+    // transactions, initialized automatically by create_account), so there's
+    // no more policies::empty_limiters/ensure_initialized dance to build here.
     tx.moveCall({
       target: `${PACKAGE_ID}::scheduler::process_due_payment`,
       typeArguments: [PUSD_TYPE_ARG],
@@ -679,7 +668,6 @@ async function main() {
         sharedObjectMut(PAYMENT_SCHEDULER_ID, SHARED_INIT_VERSION_SCHEDULER)(tx),
         sharedObjectMut(summary.ids.platformId!, PLATFORM_INITIAL_VERSION)(tx),
         sharedObjectMut(summary.ids.accountId!, ACCOUNT_INITIAL_VERSION)(tx),
-        limiters,
         tx.object(CLOCK_OBJECT_ID),
       ],
     });
@@ -699,19 +687,6 @@ async function main() {
   // ------------------------------------------------------------------
   {
     const tx = newTx(keypair);
-    const limiters = tx.moveCall({
-      target: `${PACKAGE_ID}::policies::empty_limiters`,
-      arguments: [tx.object(CLOCK_OBJECT_ID)],
-    });
-    tx.moveCall({
-      target: `${PACKAGE_ID}::policies::ensure_initialized`,
-      typeArguments: [PUSD_TYPE_ARG],
-      arguments: [
-        tx.object(summary.ids.accountId!),
-        limiters,
-        tx.object(CLOCK_OBJECT_ID),
-      ],
-    });
     tx.moveCall({
       target: `${PACKAGE_ID}::scheduler::process_due_payment`,
       typeArguments: [PUSD_TYPE_ARG],
@@ -720,7 +695,6 @@ async function main() {
         sharedObjectMut(PAYMENT_SCHEDULER_ID, SHARED_INIT_VERSION_SCHEDULER)(tx),
         sharedObjectMut(summary.ids.platformId!, PLATFORM_INITIAL_VERSION)(tx),
         sharedObjectMut(summary.ids.accountId!, ACCOUNT_INITIAL_VERSION)(tx),
-        limiters,
         tx.object(CLOCK_OBJECT_ID),
       ],
     });

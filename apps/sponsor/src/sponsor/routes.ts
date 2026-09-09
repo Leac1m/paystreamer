@@ -1,7 +1,10 @@
 import { Router, Request, Response } from 'express';
 import { prepareTransaction, executeTransaction, SponsorError } from './service.js';
+import { rateLimit } from './rateLimit.js';
 
 const router: Router = Router();
+
+router.use(rateLimit);
 
 /**
  * POST /prepare
@@ -57,11 +60,18 @@ router.post('/prepare', async (req: Request, res: Response) => {
  */
 router.post('/execute', async (req: Request, res: Response) => {
   try {
-    const { bytes, userSignature, userAddress } = req.body;
+    const { bytes, token, userSignature, userAddress } = req.body;
 
     if (!bytes || typeof bytes !== 'string') {
       return res.status(400).json({
         error: 'Missing or invalid "bytes" field',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    if (!token || typeof token !== 'string') {
+      return res.status(400).json({
+        error: 'Missing or invalid "token" field',
         code: 'VALIDATION_ERROR',
       });
     }
@@ -89,7 +99,7 @@ router.post('/execute', async (req: Request, res: Response) => {
 
     console.log(`[Sponsor] Executing transaction for user: ${userAddress}`);
 
-    const result = await executeTransaction({ bytes, userSignature, userAddress });
+    const result = await executeTransaction({ bytes, token, userSignature, userAddress });
     return res.json(result);
   } catch (error) {
     console.error('[Sponsor] Error executing transaction:', error);

@@ -15,9 +15,8 @@ describe('buildOnboardWithSwapTx', () => {
       clockId: '0x6',
       denomination: '0xPKG::pusd::PUSD',
       platformId: '0x1',
+      platformInitVersion: 1,
       tierIndex: 0,
-      tierAmount: 10_000_000_000n,
-      tierFrequencyMs: 2_592_000_000n,
       performSwap,
     });
 
@@ -59,9 +58,8 @@ describe('buildOnboardWithSwapTx', () => {
       clockId: '0x6',
       denomination: '0xPKG::pusd::PUSD',
       platformId: '0x1',
+      platformInitVersion: 1,
       tierIndex: 0,
-      tierAmount: 10_000_000_000n,
-      tierFrequencyMs: 2_592_000_000n,
       performSwap,
     });
 

@@ -1,5 +1,7 @@
-/// `subscriptions::policies` — two-pass policy evaluation against the
-/// per-account `PolicySet` declared in `account.move`.
+/// `subscriptions::policies` — two-pass policy evaluation against a
+/// per-account `PolicySet` (the value type itself is declared in
+/// `account.move`; this module only ever sees its fields as plain `u64`s,
+/// see the note on `evaluate`'s signature below).
 ///
 /// ## Why two passes
 ///
@@ -17,13 +19,11 @@
 ///
 /// ## Architecture mapping
 ///
-/// The `PolicySet` value type (per_tx_max, monthly_max, min_balance,
-/// frequency_min_ms) is declared in `account.move`; this module adds
-/// the evaluation behavior. The per-account rate-limiter state is held in a
-/// `PolicyLimiters` struct that callers (`payment.move`)
-/// initialize on demand to decouple the `SubscriptionAccount` from the clock.
-/// store alongside the account — `has store, drop`, no `key`, embedded
-/// wherever the integrator wants.
+/// The per-account rate-limiter state is held in a `PolicyLimiters` struct
+/// — `has store, drop`, no `key` — embedded directly as a field of
+/// `SubscriptionAccount<T>` in `account.move`, so consumed capacity
+/// persists across transactions instead of being reconstructed fresh (and
+/// silently forgotten) on every call.
 ///
 /// `PolicyLimiters` carries three OZ `RateLimiter`s:
 /// - `per_tx`   — `Cooldown` of `capacity = per_tx_max` with the
@@ -49,7 +49,16 @@
 module subscriptions::policies {
     use sui::clock::Clock;
     use openzeppelin_utils::rate_limiter::{Self, RateLimiter};
-    use subscriptions::account::{Self, SubscriptionAccount, PolicySet};
+
+    // This module takes `PolicySet` fields as plain `u64`s rather than a
+    // `&account::PolicySet` reference. `account.move` now embeds a
+    // `PolicyLimiters` field (see the fund-theft-adjacent HIGH-02 fix:
+    // limiter state must persist on the account, not be reconstructed
+    // fresh per PTB), which means `account.move` depends on this module.
+    // If this module depended back on `account.move` for `PolicySet`,
+    // that would be a cyclic module dependency, which Move rejects.
+    // Taking raw fields keeps the dependency one-directional and also
+    // makes this module fully account-agnostic — a nice side effect.
 
     // === Errors ===
     //
@@ -143,23 +152,24 @@ module subscriptions::policies {
     /// changes (see the rate_limiter module docs, "Reconfiguration":
     /// any change to the rate must re-anchor to `clock.timestamp_ms()`
     /// so the new rate only applies going forward).
-    public fun ensure_initialized<T>(
-        account: &SubscriptionAccount<T>,
+    public fun ensure_initialized(
+        per_tx_max: u64,
+        monthly_max: u64,
+        frequency_min_ms: u64,
         limiters: &mut PolicyLimiters,
         clock: &Clock,
     ) {
-        let ps = account::policies(account);
         let now = clock.timestamp_ms();
 
         // per_tx Cooldown: capacity = per_tx_max, cooldown window =
-        // frequency_min_ms. With ps.per_tx_max = 0 the OZ constructor
+        // frequency_min_ms. With per_tx_max = 0 the OZ constructor
         // would abort (EZeroCapacity); the `if > 0` guard substitutes 1
         // so the limiter can still be constructed. The evaluator
-        // already skips per_tx checks when `ps.per_tx_max == 0`, so
+        // already skips per_tx checks when `per_tx_max == 0`, so
         // this synthesized capacity is never consumed.
         limiters.per_tx = rate_limiter::new_cooldown(
-            if (account::policy_per_tx_max(ps) > 0) account::policy_per_tx_max(ps) else 1,
-            if (account::policy_frequency_min_ms(ps) > 0) account::policy_frequency_min_ms(ps) else 1,
+            if (per_tx_max > 0) per_tx_max else 1,
+            if (frequency_min_ms > 0) frequency_min_ms else 1,
             0,
             0,
             clock,
@@ -172,7 +182,7 @@ module subscriptions::policies {
         // seed, OZ's bucket accrual would return 0 for the first
         // window (the bucket starts empty and only refills at the
         // next interval boundary), which is the wrong default.
-        let monthly_cap = if (account::policy_monthly_max(ps) > 0) account::policy_monthly_max(ps) else 1;
+        let monthly_cap = if (monthly_max > 0) monthly_max else 1;
         limiters.monthly = rate_limiter::new_fixed_window(
             monthly_cap,
             30 * 24 * 60 * 60 * 1_000,
@@ -189,7 +199,7 @@ module subscriptions::policies {
         // `cooldown_end_ms = now + frequency_min_ms`.
         limiters.frequency = rate_limiter::new_cooldown(
             1,
-            if (account::policy_frequency_min_ms(ps) > 0) account::policy_frequency_min_ms(ps) else 1,
+            if (frequency_min_ms > 0) frequency_min_ms else 1,
             0,
             0,
             clock,
@@ -261,34 +271,40 @@ module subscriptions::policies {
     /// `payment.move`) is responsible for asserting `allowed` before
     /// proceeding to the money-moving path.
     ///
-    /// Note: `min_balance` policy is no longer enforced at evaluation
-    /// time since the subscriber's address balance is not accessible
-    /// in the address-balance model. Insufficient balance failures
-    /// are surfaced by the withdrawal/redeem operations at payment time.
-    public fun evaluate<T>(
-        account: &SubscriptionAccount<T>,
+    /// `per_tx_max`/`monthly_max`/`min_balance`/`frequency_min_ms` are the
+    /// account's `PolicySet` fields, and `balance` is its live headroom
+    /// (smallest unit of its coin type) — all passed by value rather than
+    /// via a `&SubscriptionAccount<T>` reference, since `payment.move`
+    /// also needs a `&mut` borrow of the account's embedded
+    /// `PolicyLimiters` in the same call, and Move (like Rust) won't
+    /// allow an immutable and mutable borrow of the same account to be
+    /// live in one call's argument list. Callers extract these values
+    /// first (cheap reads), then pass `account::limiters_mut(account)`.
+    public fun evaluate(
+        per_tx_max: u64,
+        monthly_max: u64,
+        min_balance: u64,
+        frequency_min_ms: u64,
+        balance: u64,
         limiters: &mut PolicyLimiters,
         amount: u64,
         clock: &Clock,
     ): (bool, vector<PolicyFailure>) {
-        let ps: &PolicySet = account::policies(account);
         let mut failures = vector[];
 
         // === Pass 1: project, do not mutate ===
 
         // per_tx: pure arithmetic against the cap; no limiter call.
-        if (account::policy_per_tx_max(ps) > 0 && amount > account::policy_per_tx_max(ps)) {
-            failures.push_back(failure_per_tx(amount, account::policy_per_tx_max(ps)),
-            );
+        if (per_tx_max > 0 && amount > per_tx_max) {
+            failures.push_back(failure_per_tx(amount, per_tx_max));
         };
 
         // monthly: project FixedWindow headroom via the read-only
         // `available(clock)`. This advances accrued headroom without
         // mutating the persisted state.
         let monthly_avail = rate_limiter::available(&limiters.monthly, clock);
-        if (account::policy_monthly_max(ps) > 0 && amount > monthly_avail) {
-            failures.push_back(failure_monthly(amount, monthly_avail),
-            );
+        if (monthly_max > 0 && amount > monthly_avail) {
+            failures.push_back(failure_monthly(amount, monthly_avail));
         };
 
         // frequency: project Cooldown headroom. The Cooldown returns
@@ -297,9 +313,19 @@ module subscriptions::policies {
         // to consume" and "gated". (capacity is 1 in this limiter, so
         // `freq_avail > 0` is equivalent to `freq_avail == 1`.)
         let freq_avail = rate_limiter::available(&limiters.frequency, clock);
-        if (account::policy_frequency_min_ms(ps) > 0 && freq_avail == 0) {
-            failures.push_back(failure_frequency(amount, 0),
-            );
+        if (frequency_min_ms > 0 && freq_avail == 0) {
+            failures.push_back(failure_frequency(amount, 0));
+        };
+
+        // min_balance: pure arithmetic against the caller-supplied live
+        // balance; no limiter involved. Saturating subtraction avoids
+        // underflow when `balance < min_balance` (the account is
+        // already below its floor).
+        if (min_balance > 0) {
+            let avail = if (balance > min_balance) { balance - min_balance } else { 0 };
+            if (amount > avail) {
+                failures.push_back(failure_min_balance(amount, avail));
+            };
         };
 
         let allowed = vector::is_empty(&failures);
@@ -314,13 +340,13 @@ module subscriptions::policies {
         // this branch is unreachable in the happy path. If a future
         // change introduces a race (e.g. external state mutation
         // between the two passes) the abort is the correct fail-safe.
-        if (account::policy_per_tx_max(ps) > 0) {
+        if (per_tx_max > 0) {
             rate_limiter::consume_or_abort(&mut limiters.per_tx, amount, clock);
         };
-        if (account::policy_monthly_max(ps) > 0) {
+        if (monthly_max > 0) {
             rate_limiter::consume_or_abort(&mut limiters.monthly, amount, clock);
         };
-        if (account::policy_frequency_min_ms(ps) > 0) {
+        if (frequency_min_ms > 0) {
             rate_limiter::consume_or_abort(&mut limiters.frequency, 1, clock);
         };
 

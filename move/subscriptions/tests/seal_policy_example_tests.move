@@ -19,6 +19,7 @@ module subscriptions::seal_policy_example_tests {
     use sui::test_scenario as ts;
     use sui::clock;
     use std::string;
+    use std::type_name;
 
     public struct TEST_USDC has drop {}
 
@@ -56,7 +57,7 @@ module subscriptions::seal_policy_example_tests {
         clock: &clock::Clock,
         scenario: &mut ts::Scenario,
     ): (account::SubscriptionAccount<TEST_USDC>, account::AccountCap, sui::object::ID) {
-        let (platform, receipt) = platform::create_platform(
+        let (mut platform, receipt) = platform::create_platform(
             string::utf8(b"TestPlatform"),
             string::utf8(b"d"),
             string::utf8(b"Test"),
@@ -64,8 +65,17 @@ module subscriptions::seal_policy_example_tests {
             clock,
             ts::ctx(scenario),
         );
+        // Tier setup must happen on the owned `Platform` value before
+        // `register_platform` consumes it by value and shares it.
+        platform::create_tier(
+            &mut platform,
+            string::utf8(b"Tier0"),
+            100,
+            1,
+            type_name::with_original_ids<TEST_USDC>(),
+            ts::ctx(scenario),
+        );
         let platform_id = sui::object::id(&platform);
-        platform::register_platform(platform, receipt);
 
         let (mut acct, cap) = account::create_account<TEST_USDC>(
             account::empty_policy_set(),
@@ -73,8 +83,10 @@ module subscriptions::seal_policy_example_tests {
             ts::ctx(scenario),
         );
         account::create_subscription<TEST_USDC>(
-            &cap, &mut acct, platform_id, 0, 100, 0, 3, clock,
+            &cap, &mut acct, &platform, 0, 3, clock,
         );
+
+        platform::register_platform(platform, receipt);
         (acct, cap, platform_id)
     }
 

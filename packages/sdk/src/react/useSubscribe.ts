@@ -71,12 +71,16 @@ export function useSubscribe(params: UseSubscribeParams) {
       try {
         const resolvedPackageId = platform?.packageId || config.packageId;
         const resolvedCoinType = platform?.coinType || config.pusdType;
+        const resolvedPlatformInitVersion = platform?.initialSharedVersion;
 
         if (!resolvedPackageId) {
           throw new Error("Could not resolve packageId for this platform.");
         }
         if (!resolvedCoinType) {
           throw new Error("Could not resolve denomination type for this platform.");
+        }
+        if (resolvedPlatformInitVersion === undefined) {
+          throw new Error("Could not resolve platform version for this platform.");
         }
 
         let coinsToUse: string[] = [];
@@ -111,9 +115,8 @@ export function useSubscribe(params: UseSubscribeParams) {
           clockId: config.clockId,
           denomination: resolvedCoinType,
           platformId: params.platformId,
+          platformInitVersion: resolvedPlatformInitVersion,
           tierIndex: params.tierIndex,
-          tierAmount: resolvedTierAmount,
-          tierFrequencyMs: resolvedTierFrequencyMs,
           maxAttempts: params.maxAttempts,
           accountId: params.accountId,
           accountCapId: params.accountCapId,

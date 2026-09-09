@@ -122,11 +122,16 @@ export interface BuildSubscribeTxParams {
   clockId: string;
   denomination: string;
   platformId: string;
+  /**
+   * Needed to build a `sharedObjectRef` for `&Platform` — `create_subscription`
+   * now reads the tier's `amount`/`frequency_ms`/`denomination` straight off
+   * the live `Platform` instead of trusting caller-supplied numbers, so it
+   * takes the platform object itself rather than just its `ID`.
+   */
+  platformInitVersion: number;
   tierIndex: number | bigint;
-  tierAmount: bigint;
-  tierFrequencyMs: bigint;
   maxAttempts?: number;
-  
+
   // Optional account details (if user already has an account)
   accountId?: string;
   accountCapId?: string;
@@ -143,7 +148,7 @@ export interface BuildSubscribeTxParams {
 
 export function buildSubscribeTx(params: BuildSubscribeTxParams) {
   const {
-    tx, packageId, clockId, denomination, platformId, tierIndex, tierAmount, tierFrequencyMs,
+    tx, packageId, clockId, denomination, platformId, platformInitVersion, tierIndex,
     maxAttempts = 3, accountId, accountCapId, depositAmount = 0n, coinsToUse = [], depositCoin
   } = params;
 
@@ -197,10 +202,12 @@ export function buildSubscribeTx(params: BuildSubscribeTxParams) {
     arguments: [
       workingCap,
       workingAccountObj,
-      tx.pure.id(platformId),
+      tx.sharedObjectRef({
+        objectId: platformId,
+        initialSharedVersion: platformInitVersion,
+        mutable: false,
+      }),
       tx.pure.u64(BigInt(tierIndex)),
-      tx.pure.u64(tierAmount),
-      tx.pure.u64(tierFrequencyMs),
       tx.pure.u8(maxAttempts),
       tx.object(clockId),
     ],
@@ -309,17 +316,10 @@ export function buildProcessPaymentTx(params: BuildProcessPaymentTxParams) {
     tx, packageId, registryId, clockId, denomination, accountId, platformId, platformInitVersion, schedulerId, schedulerInitVersion
   } = params;
 
-  const limiters = tx.moveCall({
-    target: `${packageId}::policies::empty_limiters`,
-    arguments: [tx.object(clockId)],
-  });
-
-  tx.moveCall({
-    target: `${packageId}::policies::ensure_initialized`,
-    typeArguments: [denomination],
-    arguments: [tx.object(accountId), limiters, tx.object(clockId)],
-  });
-
+  // Rate-limiter state now lives on the account itself (persisted across
+  // transactions, initialized automatically by `create_account`), so there's
+  // no more `policies::empty_limiters`/`ensure_initialized` dance to build
+  // and thread through here.
   tx.moveCall({
     target: `${packageId}::scheduler::process_due_payment`,
     typeArguments: [denomination],
@@ -336,7 +336,6 @@ export function buildProcessPaymentTx(params: BuildProcessPaymentTxParams) {
         mutable: true,
       }),
       tx.object(accountId),
-      limiters,
       tx.object(clockId),
     ],
   });
@@ -359,26 +358,30 @@ export interface BuildProcessRoutedPaymentTxParams {
   /** Upper bound on how much of the account's FundingCoin the swap may spend — also the amount policy limiters are evaluated against. */
   maxSpend: bigint;
   /**
-   * Called with the `Coin<FundingCoin>` withdrawn from the account (a
-   * transaction argument, not a value) — perform your swap against it
-   * (e.g. `deepbook.swapExactQuantity`) and return the resulting
-   * `Coin<PlatformCoin>` plus any unspent `Coin<FundingCoin>` change.
-   * Composed into the same `tx`, between `withdraw_for_route` and
-   * `process_routed_payment` — this is the only place a swap can go,
-   * since the funding coin doesn't exist until `withdraw_for_route` runs.
+   * Called with a helper to pull `Coin<FundingCoin>` out of the potato's
+   * escrow (`extractForSwap(amount)`) and one to put unspent proceeds
+   * back (`refundToPotato(coin)`) — perform your swap against the
+   * extracted coin (e.g. `deepbook.swapExactQuantity`) and return the
+   * resulting `Coin<PlatformCoin>`. Any `Coin<FundingCoin>` you don't
+   * extract, or that you refund, is auto-returned to the account at
+   * settlement — there's no separate "change" argument anymore (see
+   * `payment::process_routed_payment`'s doc comment: the withdrawn
+   * value stays in a package-controlled escrow instead of ever
+   * becoming a free-floating coin, which is what closes the
+   * fund-theft finding this replaced).
    */
-  performSwap: (fundingCoin: any) => { platformCoin: any; fundingChange: any };
+  performSwap: (extractForSwap: (amount: bigint) => any, refundToPotato: (coin: any) => void) => { platformCoin: any };
 }
 
 /**
  * Recurring, scheduler-driven routed payment: withdraws up to `maxSpend`
- * of the account's held coin, lets the caller swap it into the platform's
- * settlement coin via `performSwap`, and settles the payment with the
- * result — refunding unspent funding-coin change back into the account.
- * Mirrors `move/subscriptions/sources/scheduler.move`'s
- * `withdraw_for_route`/`process_routed_payment` pair exactly; see
- * roadmap.md Phase 3 for why this exists (the on-chain side was already
- * fully implemented, just never wired up to the SDK).
+ * of the account's held coin into a `RoutingPotato`'s escrow, lets the
+ * caller swap it into the platform's settlement coin via `performSwap`,
+ * and settles the payment with the result — whatever wasn't pulled out
+ * of escrow for the swap auto-refunds into the account. Mirrors
+ * `move/subscriptions/sources/scheduler.move`'s
+ * `withdraw_for_route`/`extract_for_swap`/`refund_to_potato`/
+ * `process_routed_payment` quartet exactly.
  */
 export function buildProcessRoutedPaymentTx(params: BuildProcessRoutedPaymentTxParams) {
   const {
@@ -386,17 +389,6 @@ export function buildProcessRoutedPaymentTx(params: BuildProcessRoutedPaymentTxP
     accountId, platformId, platformInitVersion, schedulerId, schedulerInitVersion,
     maxSpend, performSwap,
   } = params;
-
-  const limiters = tx.moveCall({
-    target: `${packageId}::policies::empty_limiters`,
-    arguments: [tx.object(clockId)],
-  });
-
-  tx.moveCall({
-    target: `${packageId}::policies::ensure_initialized`,
-    typeArguments: [fundingCoinType],
-    arguments: [tx.object(accountId), limiters, tx.object(clockId)],
-  });
 
   const schedulerRef = tx.sharedObjectRef({
     objectId: schedulerId,
@@ -409,20 +401,30 @@ export function buildProcessRoutedPaymentTx(params: BuildProcessRoutedPaymentTxP
     mutable: true,
   });
 
-  const [fundingCoin, potato] = tx.moveCall({
+  const potato = tx.moveCall({
     target: `${packageId}::scheduler::withdraw_for_route`,
     typeArguments: [fundingCoinType, platformCoinType],
     arguments: [
       schedulerRef,
       platformRef,
       tx.object(accountId),
-      limiters,
       tx.object(clockId),
       tx.pure.u64(maxSpend),
     ],
   });
 
-  const { platformCoin, fundingChange } = performSwap(fundingCoin);
+  const extractForSwap = (amount: bigint) => tx.moveCall({
+    target: `${packageId}::scheduler::extract_for_swap`,
+    typeArguments: [fundingCoinType, platformCoinType],
+    arguments: [schedulerRef, potato, tx.pure.u64(amount)],
+  });
+  const refundToPotato = (coin: any) => tx.moveCall({
+    target: `${packageId}::scheduler::refund_to_potato`,
+    typeArguments: [fundingCoinType, platformCoinType],
+    arguments: [schedulerRef, potato, coin],
+  });
+
+  const { platformCoin } = performSwap(extractForSwap, refundToPotato);
 
   tx.moveCall({
     target: `${packageId}::scheduler::process_routed_payment`,
@@ -434,7 +436,6 @@ export function buildProcessRoutedPaymentTx(params: BuildProcessRoutedPaymentTxP
       platformRef,
       tx.object(accountId),
       platformCoin,
-      fundingChange,
       tx.object(clockId),
     ],
   });

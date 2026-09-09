@@ -20,7 +20,6 @@ module subscriptions::scheduler {
     use sui::clock::Clock;
     use subscriptions::account::{Self, SubscriptionAccount};
     use subscriptions::platform::{Self, Platform};
-    use subscriptions::policies::{Self, PolicyLimiters};
     use subscriptions::payment::{Self, RoutingPotato};
     use sui::coin::Coin;
 
@@ -105,7 +104,6 @@ module subscriptions::scheduler {
         scheduler: &mut PaymentScheduler,
         platform: &mut Platform,
         account: &mut SubscriptionAccount<T>,
-        policy_limiters: &mut PolicyLimiters,
         clock: &Clock,
         ctx: &mut TxContext,
     ) {
@@ -118,7 +116,6 @@ module subscriptions::scheduler {
             registry,
             platform,
             account,
-            policy_limiters,
             clock,
             ctx,
         );
@@ -134,29 +131,51 @@ module subscriptions::scheduler {
     // === Routed Payments ===
 
     /// Step 1 of a routed payment. The scheduler withdraws `max_spend` of
-    /// `FundingCoin` to perform an off-chain or DEX swap into `PlatformCoin`.
+    /// `FundingCoin` into the returned potato's escrow, to perform an
+    /// off-chain or DEX swap into `PlatformCoin` via `extract_for_swap`.
     public fun withdraw_for_route<FundingCoin, PlatformCoin>(
         _scheduler: &mut PaymentScheduler,
         platform: &mut Platform,
         account: &mut SubscriptionAccount<FundingCoin>,
-        policy_limiters: &mut PolicyLimiters,
         clock: &Clock,
         max_spend: u64,
         ctx: &mut TxContext,
-    ): (Coin<FundingCoin>, RoutingPotato<FundingCoin, PlatformCoin>) {
+    ): RoutingPotato<FundingCoin, PlatformCoin> {
         payment::withdraw_for_route(
             platform,
             account,
-            policy_limiters,
             clock,
             max_spend,
             ctx,
         )
     }
 
+    /// Pulls `amount` of `FundingCoin` out of the potato's escrow as a
+    /// spendable `Coin`, to feed to a DEX/swap step. See
+    /// `payment::extract_for_swap`.
+    public fun extract_for_swap<FundingCoin, PlatformCoin>(
+        _scheduler: &mut PaymentScheduler,
+        potato: &mut RoutingPotato<FundingCoin, PlatformCoin>,
+        amount: u64,
+        ctx: &mut TxContext,
+    ): Coin<FundingCoin> {
+        payment::extract_for_swap(potato, amount, ctx)
+    }
+
+    /// Returns unspent swap proceeds back into the potato's escrow. See
+    /// `payment::refund_to_potato`.
+    public fun refund_to_potato<FundingCoin, PlatformCoin>(
+        _scheduler: &mut PaymentScheduler,
+        potato: &mut RoutingPotato<FundingCoin, PlatformCoin>,
+        refund: Coin<FundingCoin>,
+    ) {
+        payment::refund_to_potato(potato, refund)
+    }
+
     /// Step 2 of a routed payment. The scheduler consumes the `RoutingPotato`
-    /// and settles the payment by providing the `Coin<PlatformCoin>` and returning
-    /// any unspent `FundingCoin` change.
+    /// and settles the payment by providing the `Coin<PlatformCoin>` — any
+    /// `FundingCoin` value still in the potato's escrow (whatever wasn't
+    /// pulled via `extract_for_swap`) is refunded to the account automatically.
     public fun process_routed_payment<FundingCoin, PlatformCoin>(
         registry: &subscriptions::registry::Registry,
         scheduler: &mut PaymentScheduler,
@@ -164,7 +183,6 @@ module subscriptions::scheduler {
         platform: &mut Platform,
         account: &mut SubscriptionAccount<FundingCoin>,
         coin: Coin<PlatformCoin>,
-        change: Coin<FundingCoin>,
         clock: &Clock,
         ctx: &mut TxContext,
     ) {
@@ -177,7 +195,6 @@ module subscriptions::scheduler {
             platform,
             account,
             coin,
-            change,
             clock,
             ctx,
         );

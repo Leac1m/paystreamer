@@ -19,6 +19,8 @@ module subscriptions::account {
     use sui::clock::Clock;
     use sui::vec_map::{Self, VecMap};
     use subscriptions::subscription::{Self, Subscription};
+    use subscriptions::policies::{Self, PolicyLimiters};
+    use subscriptions::platform::{Self, Platform};
     use sui::event;
     use sui::transfer;
     use sui::tx_context::TxContext;
@@ -114,6 +116,10 @@ module subscriptions::account {
         subscriptions: VecMap<ID, Subscription>,
         /// Policy set. Replaced wholesale via `update_policies`.
         policies: PolicySet,
+        /// Live rate-limiter state backing `policies`. Persisted here
+        /// (rather than reconstructed fresh per PTB) so consumed
+        /// capacity survives across transactions — see `limiters_mut`.
+        limiters: PolicyLimiters,
         /// Lifecycle status. Pause cascades to subscriptions; close
         /// is terminal.
         status: AccountStatus,
@@ -164,6 +170,13 @@ module subscriptions::account {
     /// (Reusing `EAccountClosed` would be misleading; this is a separate
     /// programmer-facing condition.)
     const EAccountNotPaused: u64 = 0x0100A;
+    /// `create_subscription`/`update_subscription_tier` referenced a
+    /// `tier_index` that doesn't exist on the given `Platform`.
+    const ETierNotFound: u64 = 0x0100B;
+    /// The referenced tier exists but has been deactivated.
+    const ETierInactive: u64 = 0x0100C;
+    /// The tier's denomination doesn't match the account's coin type `T`.
+    const EWrongDenomination: u64 = 0x0100D;
 
     // === Events ===
     //
@@ -241,12 +254,22 @@ module subscriptions::account {
         let acct_uid = object::new(ctx);
         let account_id = object::uid_to_inner(&acct_uid);
 
+        let mut limiters = policies::empty_limiters(clock);
+        policies::ensure_initialized(
+            policy_per_tx_max(&policies),
+            policy_monthly_max(&policies),
+            policy_frequency_min_ms(&policies),
+            &mut limiters,
+            clock,
+        );
+
         let account = SubscriptionAccount<T> {
             id: acct_uid,
             coin_type: type_name::with_original_ids<T>(),
             balance: balance::zero<T>(),
             subscriptions: vec_map::empty(),
             policies,
+            limiters,
             status: account_status_active(),
             created_at: now,
             nonce: 0,
@@ -410,6 +433,14 @@ module subscriptions::account {
     /// the OWNER permission. Both old and new sets are emitted in the
     /// `PoliciesUpdated` event for off-chain reconciliation.
     ///
+    /// Also re-anchors the account's rate-limiter state against the new
+    /// caps (`policies::ensure_initialized`), which resets consumed
+    /// usage — a deliberate choice: an owner-authorized policy change
+    /// starts fresh rather than carrying over consumption measured
+    /// against the old caps. This matches `policies.move`'s existing
+    /// "Reconfiguration" guidance to always re-anchor rate changes to
+    /// the call-time clock.
+    ///
     /// #### Aborts
     /// - `EInvalidCap` if `cap.account_id != object::id(account)`.
     /// - `EUnauthorized` if the cap lacks the OWNER bit.
@@ -417,10 +448,18 @@ module subscriptions::account {
         cap: &AccountCap,
         account: &mut SubscriptionAccount<T>,
         new_policies: PolicySet,
+        clock: &Clock,
         ) {
         assert!(cap.account_id == object::id(account), EInvalidCap);
         let old_policies = account.policies;
         account.policies = new_policies;
+        policies::ensure_initialized(
+            policy_per_tx_max(&new_policies),
+            policy_monthly_max(&new_policies),
+            policy_frequency_min_ms(&new_policies),
+            &mut account.limiters,
+            clock,
+        );
         event::emit(PoliciesUpdated {
             account_id: object::id(account),
             old_policies,
@@ -573,6 +612,20 @@ module subscriptions::account {
         &account.policies
     }
 
+    /// Mutable handle to the account's persisted rate-limiter state.
+    /// `public(package)` so only `payment.move` (same package) can
+    /// consume limiter capacity — external callers go through the
+    /// `policies::evaluate` call inside the payment path, never
+    /// directly. Persisting this on the account (rather than
+    /// reconstructing it fresh per PTB, as the previous revision did)
+    /// is what makes consumed capacity actually survive across
+    /// transactions.
+    public(package) fun limiters_mut<T>(
+        account: &mut SubscriptionAccount<T>,
+    ): &mut PolicyLimiters {
+        &mut account.limiters
+    }
+
     /// Per-account replay nonce.
     /// Role: any caller (read-only view).
     public fun nonce<T>(account: &SubscriptionAccount<T>): u64 { account.nonce }
@@ -638,15 +691,46 @@ module subscriptions::account {
         account.subscriptions.length()
     }
 
+    // === Tier validation ===
+
+    /// Look up `tier_index` on `platform`, verify it's usable for an
+    /// account denominated in `T`, and return its live `(amount,
+    /// frequency_ms)`. Shared by `create_subscription` and
+    /// `update_subscription_tier` so a subscription's stored snapshot
+    /// can never diverge from a real, active, correctly-denominated
+    /// tier the platform actually published — the caller no longer
+    /// supplies `tier_amount`/`tier_frequency_ms` independently.
+    ///
+    /// Note on tier deactivation: this only blocks *new* subscriptions
+    /// (and tier switches) referencing a deactivated tier. Existing
+    /// subscriptions already created against that tier keep billing at
+    /// their locked-in stored snapshot — billing reads `Subscription`'s
+    /// own fields, never the live `Platform`, so deactivating a tier
+    /// intentionally has no retroactive effect.
+    ///
+    /// #### Aborts
+    /// - `ETierNotFound` if `tier_index` doesn't exist on `platform`.
+    /// - `ETierInactive` if the tier has been deactivated.
+    /// - `EWrongDenomination` if the tier's coin type isn't `T`.
+    fun validated_tier<T>(platform: &Platform, tier_index: u64): (u64, u64) {
+        let tiers = platform::tiers(platform);
+        assert!(vec_map::contains(tiers, &tier_index), ETierNotFound);
+        let tier = vec_map::get(tiers, &tier_index);
+        assert!(platform::tier_is_active(tier), ETierInactive);
+        assert!(
+            *platform::tier_denomination(tier) == type_name::with_original_ids<T>(),
+            EWrongDenomination,
+        );
+        (platform::tier_amount(tier), platform::tier_frequency_ms(tier))
+    }
+
     // === create_subscription ===
 
     public fun create_subscription<T>(
         cap: &AccountCap,
         account: &mut SubscriptionAccount<T>,
-        platform_id: ID,
+        platform: &Platform,
         tier_index: u64,
-        tier_amount: u64,
-        tier_frequency_ms: u64,
         max_attempts: u8,
         clock: &Clock,
     ) {
@@ -655,6 +739,7 @@ module subscriptions::account {
         assert!(is_active(status_ref), EAccountPaused);
         assert!(!is_closed(status_ref), EAccountClosed);
 
+        let platform_id = object::id(platform);
         if (vec_map::contains(subscriptions(account), &platform_id)) {
             let existing = get_subscription(account, &platform_id);
             assert!(
@@ -663,6 +748,7 @@ module subscriptions::account {
             );
         };
 
+        let (tier_amount, tier_frequency_ms) = validated_tier<T>(platform, tier_index);
         let sub = subscription::create(
             object::id(account),
             platform_id,
@@ -732,14 +818,14 @@ module subscriptions::account {
     public fun update_subscription_tier<T>(
         cap: &AccountCap,
         account: &mut SubscriptionAccount<T>,
-        platform_id: ID,
+        platform: &Platform,
         tier_index: u64,
-        tier_amount: u64,
-        tier_frequency_ms: u64,
         clock: &Clock,
     ) {
         assert!(account_cap_id(cap) == object::id(account), EInvalidCap);
+        let (tier_amount, tier_frequency_ms) = validated_tier<T>(platform, tier_index);
         let account_id = object::id(account);
+        let platform_id = object::id(platform);
         let sub = get_subscription_mut(account, &platform_id);
         subscription::update_tier(sub, account_id, tier_index, tier_amount, tier_frequency_ms, clock);
     }
@@ -786,11 +872,19 @@ module subscriptions::account {
 
     // === can_bill ===
 
+    /// True iff `platform_id`'s subscription is due AND the account
+    /// itself is active. A paused account cascades to every embedded
+    /// subscription's billability here — `pause_account` only flips the
+    /// account-level status; without this check, permissionless callers
+    /// could keep billing a paused account's still-"due" subscriptions.
     public fun can_bill<T>(
         account: &SubscriptionAccount<T>,
         platform_id: ID,
         clock: &Clock,
     ): bool {
+        if (!is_active(&account.status)) {
+            return false
+        };
         if (!vec_map::contains(subscriptions(account), &platform_id)) {
             return false
         };
@@ -867,12 +961,21 @@ module subscriptions::account {
         ctx: &mut TxContext,
     ): SubscriptionAccount<T> {
         let now = clock.timestamp_ms();
+        let mut limiters = policies::empty_limiters(clock);
+        policies::ensure_initialized(
+            policy_per_tx_max(&initial_policies),
+            policy_monthly_max(&initial_policies),
+            policy_frequency_min_ms(&initial_policies),
+            &mut limiters,
+            clock,
+        );
         SubscriptionAccount<T> {
             id: object::new(ctx),
             coin_type: type_name::with_original_ids<T>(),
             balance: balance::zero<T>(),
             subscriptions: vec_map::empty(),
             policies: initial_policies,
+            limiters,
             status: account_status_active(),
             created_at: now,
             nonce: 0,
@@ -897,6 +1000,7 @@ module subscriptions::account {
             balance,
             mut subscriptions,
             policies: _,
+            limiters: _,
             status: _,
             created_at: _,
             nonce: _,

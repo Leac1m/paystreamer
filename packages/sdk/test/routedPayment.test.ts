@@ -17,44 +17,58 @@ describe('buildProcessRoutedPaymentTx', () => {
     maxSpend: 100_000_000n,
   };
 
-  it('withdraws via scheduler::withdraw_for_route, calls performSwap with the withdrawn coin, then settles via process_routed_payment', () => {
+  it('withdraws into an escrowed potato, extracts via extract_for_swap, and settles with no caller-supplied change argument', () => {
+    // The withdrawn value now stays in a package-controlled `RoutingPotato`
+    // escrow instead of being handed to the caller as a free coin — this is
+    // the fix for the fund-theft finding (a caller could previously lie
+    // about how much "change" was left over). `performSwap` gets helper
+    // functions instead of a raw coin.
     const tx = new Transaction();
     const moveCallSpy = vi.spyOn(tx, 'moveCall');
 
-    let capturedFundingCoinArg: any;
-    const performSwap = vi.fn().mockImplementation((fundingCoin: any) => {
-      capturedFundingCoinArg = fundingCoin;
-      return {
-        platformCoin: tx.pure.u64(0),
-        fundingChange: fundingCoin,
-      };
+    let capturedExtractedCoin: any;
+    const performSwap = vi.fn().mockImplementation((extractForSwap: (amount: bigint) => any, refundToPotato: (coin: any) => void) => {
+      capturedExtractedCoin = extractForSwap(baseParams.maxSpend);
+      refundToPotato(tx.pure.u64(0));
+      return { platformCoin: tx.pure.u64(0) };
     });
 
     buildProcessRoutedPaymentTx({ tx, ...baseParams, performSwap });
 
     expect(performSwap).toHaveBeenCalledTimes(1);
-    expect(capturedFundingCoinArg).toBeDefined();
+    expect(capturedExtractedCoin).toBeDefined();
 
     const targets = moveCallSpy.mock.calls.map((call) => (call[0] as any).target);
     expect(targets).toEqual([
-      '0xPKG::policies::empty_limiters',
-      '0xPKG::policies::ensure_initialized',
       '0xPKG::scheduler::withdraw_for_route',
+      '0xPKG::scheduler::extract_for_swap',
+      '0xPKG::scheduler::refund_to_potato',
       '0xPKG::scheduler::process_routed_payment',
     ]);
 
     const withdrawCall = moveCallSpy.mock.calls.find((c) => (c[0] as any).target === '0xPKG::scheduler::withdraw_for_route')![0] as any;
     expect(withdrawCall.typeArguments).toEqual([baseParams.fundingCoinType, baseParams.platformCoinType]);
-    // arguments: [schedulerRef, platformRef, account, limiters, clock, maxSpend]
-    expect(withdrawCall.arguments).toHaveLength(6);
+    // arguments: [schedulerRef, platformRef, account, clock, maxSpend] — no limiters argument anymore.
+    expect(withdrawCall.arguments).toHaveLength(5);
+
+    const extractCall = moveCallSpy.mock.calls.find((c) => (c[0] as any).target === '0xPKG::scheduler::extract_for_swap')![0] as any;
+    // arguments: [schedulerRef, potato, amount]
+    expect(extractCall.arguments).toHaveLength(3);
+
+    const refundCall = moveCallSpy.mock.calls.find((c) => (c[0] as any).target === '0xPKG::scheduler::refund_to_potato')![0] as any;
+    // arguments: [schedulerRef, potato, refundCoin]
+    expect(refundCall.arguments).toHaveLength(3);
 
     const settleCall = moveCallSpy.mock.calls.find((c) => (c[0] as any).target === '0xPKG::scheduler::process_routed_payment')![0] as any;
     expect(settleCall.typeArguments).toEqual([baseParams.fundingCoinType, baseParams.platformCoinType]);
-    // arguments: [registry, schedulerRef, potato, platformRef, account, platformCoin, fundingChange, clock]
-    expect(settleCall.arguments).toHaveLength(8);
+    // arguments: [registry, schedulerRef, potato, platformRef, account, platformCoin, clock] — no
+    // fundingChange argument anymore; unspent escrow auto-refunds on-chain.
+    expect(settleCall.arguments).toHaveLength(7);
 
-    // the potato withdraw_for_route returned must be the exact one settle consumes.
-    const [, withdrawPotato] = moveCallSpy.mock.results[2].value as [any, any];
+    // The same potato flows through withdraw -> extract -> refund -> settle.
+    const withdrawPotato = moveCallSpy.mock.results[0].value;
+    expect(extractCall.arguments[1]).toBe(withdrawPotato);
+    expect(refundCall.arguments[1]).toBe(withdrawPotato);
     expect(settleCall.arguments[2]).toBe(withdrawPotato);
   });
 });

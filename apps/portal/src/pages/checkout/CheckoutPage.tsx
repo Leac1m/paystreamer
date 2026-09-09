@@ -113,6 +113,7 @@ function CheckoutExperience() {
             setSelectedTierParams(null);
           }}
           platformId={platformId!}
+          platformInitVersion={platform?.initialSharedVersion ?? 0}
           tierIndex={selectedTierParams.index}
           tierAmount={selectedTierParams.amount}
           tierFrequencyMs={selectedTierParams.frequency}

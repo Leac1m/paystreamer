@@ -96,7 +96,12 @@ export async function processRoutedPayment(
     schedulerId: PAYMENT_SCHEDULER_ID,
     schedulerInitVersion,
     maxSpend: BigInt(pool.maxSpend),
-    performSwap: (fundingCoin) => {
+    performSwap: (extractForSwap, refundToPotato) => {
+      // Pull the full `maxSpend` out of the potato's escrow for the swap —
+      // whatever DeepBook doesn't consume comes back via `refundToPotato`
+      // below rather than as a caller-supplied "change" value, so there's
+      // nothing here for a malicious caller to lie about.
+      const fundingCoin = extractForSwap(BigInt(pool.maxSpend));
       const deepCoinArg = tx.object(deepCoinRef.objectId);
       const { outputCoin, inputChange, deepChange } = swapExactQuantity({
         deepbook,
@@ -119,7 +124,11 @@ export async function processRoutedPayment(
       const [exactPlatformCoin] = tx.splitCoins(outputCoin, [tx.pure.u64(sub.tierAmount)]);
       tx.transferObjects([outputCoin, deepChange], tx.pure.address(schedulerAddress));
 
-      return { platformCoin: exactPlatformCoin, fundingChange: inputChange };
+      // Any unfilled input (a partial-fill leftover) goes back into
+      // escrow, so it lands back in the account's balance at settlement.
+      refundToPotato(inputChange);
+
+      return { platformCoin: exactPlatformCoin };
     },
   });
 

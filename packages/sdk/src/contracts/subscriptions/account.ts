@@ -31,6 +31,7 @@ import * as type_name from './deps/std/type_name.js';
 import * as balance_1 from './deps/sui/balance.js';
 import * as vec_map from './deps/sui/vec_map.js';
 import * as subscription from './subscription.js';
+import * as policies_1 from './policies.js';
 const $moduleName = '@local-pkg/subscriptions::account';
 export const PolicySet = new MoveStruct({ name: `${$moduleName}::PolicySet`, fields: {
         /** Per-transaction maximum amount. `0` = no cap. */
@@ -58,6 +59,12 @@ export const SubscriptionAccount = new MoveStruct({ name: `${$moduleName}::Subsc
         subscriptions: vec_map.VecMap(bcs.Address, subscription.Subscription),
         /** Policy set. Replaced wholesale via `update_policies`. */
         policies: PolicySet,
+        /**
+         * Live rate-limiter state backing `policies`. Persisted here (rather than
+         * reconstructed fresh per PTB) so consumed capacity survives across transactions —
+         * see `limiters_mut`.
+         */
+        limiters: policies_1.PolicyLimiters,
         /** Lifecycle status. Pause cascades to subscriptions; close is terminal. */
         status: AccountStatus,
         /** Creation timestamp (ms, Sui `Clock`). */
@@ -737,6 +744,13 @@ export interface UpdatePoliciesOptions {
  * permission. Both old and new sets are emitted in the `PoliciesUpdated` event for
  * off-chain reconciliation.
  *
+ * Also re-anchors the account's rate-limiter state against the new caps
+ * (`policies::ensure_initialized`), which resets consumed usage — a deliberate
+ * choice: an owner-authorized policy change starts fresh rather than carrying over
+ * consumption measured against the old caps. This matches `policies.move`'s
+ * existing "Reconfiguration" guidance to always re-anchor rate changes to the
+ * call-time clock.
+ *
  * #### Aborts
  *
  * - `EInvalidCap` if `cap.account_id != object::id(account)`.
@@ -747,7 +761,8 @@ export function updatePolicies(options: UpdatePoliciesOptions) {
     const argumentsTypes = [
         null,
         null,
-        null
+        null,
+        '0x2::clock::Clock'
     ] satisfies (string | null)[];
     const parameterNames = ["cap", "account", "newPolicies"];
     return (tx: Transaction) => tx.moveCall({
@@ -1133,10 +1148,8 @@ export function subscriptionCount(options: SubscriptionCountOptions) {
 export interface CreateSubscriptionArguments {
     cap: RawTransactionArgument<string>;
     account: RawTransactionArgument<string>;
-    platformId: RawTransactionArgument<string>;
+    platform: RawTransactionArgument<string>;
     tierIndex: RawTransactionArgument<number | bigint>;
-    tierAmount: RawTransactionArgument<number | bigint>;
-    tierFrequencyMs: RawTransactionArgument<number | bigint>;
     maxAttempts: RawTransactionArgument<number>;
 }
 export interface CreateSubscriptionOptions {
@@ -1144,10 +1157,8 @@ export interface CreateSubscriptionOptions {
     arguments: CreateSubscriptionArguments | [
         cap: RawTransactionArgument<string>,
         account: RawTransactionArgument<string>,
-        platformId: RawTransactionArgument<string>,
+        platform: RawTransactionArgument<string>,
         tierIndex: RawTransactionArgument<number | bigint>,
-        tierAmount: RawTransactionArgument<number | bigint>,
-        tierFrequencyMs: RawTransactionArgument<number | bigint>,
         maxAttempts: RawTransactionArgument<number>
     ];
     typeArguments: [
@@ -1159,14 +1170,12 @@ export function createSubscription(options: CreateSubscriptionOptions) {
     const argumentsTypes = [
         null,
         null,
-        '0x2::object::ID',
-        'u64',
-        'u64',
+        null,
         'u64',
         'u8',
         '0x2::clock::Clock'
     ] satisfies (string | null)[];
-    const parameterNames = ["cap", "account", "platformId", "tierIndex", "tierAmount", "tierFrequencyMs", "maxAttempts"];
+    const parameterNames = ["cap", "account", "platform", "tierIndex", "maxAttempts"];
     return (tx: Transaction) => tx.moveCall({
         package: packageAddress,
         module: 'account',
@@ -1313,20 +1322,16 @@ export function updateSubscriptionMaxAttempts(options: UpdateSubscriptionMaxAtte
 export interface UpdateSubscriptionTierArguments {
     cap: RawTransactionArgument<string>;
     account: RawTransactionArgument<string>;
-    platformId: RawTransactionArgument<string>;
+    platform: RawTransactionArgument<string>;
     tierIndex: RawTransactionArgument<number | bigint>;
-    tierAmount: RawTransactionArgument<number | bigint>;
-    tierFrequencyMs: RawTransactionArgument<number | bigint>;
 }
 export interface UpdateSubscriptionTierOptions {
     package?: string;
     arguments: UpdateSubscriptionTierArguments | [
         cap: RawTransactionArgument<string>,
         account: RawTransactionArgument<string>,
-        platformId: RawTransactionArgument<string>,
-        tierIndex: RawTransactionArgument<number | bigint>,
-        tierAmount: RawTransactionArgument<number | bigint>,
-        tierFrequencyMs: RawTransactionArgument<number | bigint>
+        platform: RawTransactionArgument<string>,
+        tierIndex: RawTransactionArgument<number | bigint>
     ];
     typeArguments: [
         string
@@ -1337,13 +1342,11 @@ export function updateSubscriptionTier(options: UpdateSubscriptionTierOptions) {
     const argumentsTypes = [
         null,
         null,
-        '0x2::object::ID',
-        'u64',
-        'u64',
+        null,
         'u64',
         '0x2::clock::Clock'
     ] satisfies (string | null)[];
-    const parameterNames = ["cap", "account", "platformId", "tierIndex", "tierAmount", "tierFrequencyMs"];
+    const parameterNames = ["cap", "account", "platform", "tierIndex"];
     return (tx: Transaction) => tx.moveCall({
         package: packageAddress,
         module: 'account',
@@ -1402,6 +1405,13 @@ export interface CanBillOptions {
         string
     ];
 }
+/**
+ * True iff `platform_id`'s subscription is due AND the account itself is active. A
+ * paused account cascades to every embedded subscription's billability here —
+ * `pause_account` only flips the account-level status; without this check,
+ * permissionless callers could keep billing a paused account's still-"due"
+ * subscriptions.
+ */
 export function canBill(options: CanBillOptions) {
     const packageAddress = options.package ?? '@local-pkg/subscriptions';
     const argumentsTypes = [

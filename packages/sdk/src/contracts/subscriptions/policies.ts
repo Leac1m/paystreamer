@@ -4,8 +4,10 @@
 
 
 /**
- * `subscriptions::policies` — two-pass policy evaluation against the per-account
- * `PolicySet` declared in `account.move`.
+ * `subscriptions::policies` — two-pass policy evaluation against a per-account
+ * `PolicySet` (the value type itself is declared in `account.move`; this module
+ * only ever sees its fields as plain `u64`s, see the note on `evaluate`'s
+ * signature below).
  * 
  * ## Why two passes
  * 
@@ -23,12 +25,11 @@
  * 
  * ## Architecture mapping
  * 
- * The `PolicySet` value type (per_tx_max, monthly_max, min_balance,
- * frequency_min_ms) is declared in `account.move`; this module adds the evaluation
- * behavior. The per-account rate-limiter state is held in a `PolicyLimiters`
- * struct that callers (`payment.move`) initialize on demand to decouple the
- * `SubscriptionAccount` from the clock. store alongside the account —
- * `has store, drop`, no `key`, embedded wherever the integrator wants.
+ * The per-account rate-limiter state is held in a `PolicyLimiters` struct —
+ * `has store, drop`, no `key` — embedded directly as a field of
+ * `SubscriptionAccount<T>` in `account.move`, so consumed capacity persists across
+ * transactions instead of being reconstructed fresh (and silently forgotten) on
+ * every call.
  * 
  * `PolicyLimiters` carries three OZ `RateLimiter`s:
  * 
@@ -107,17 +108,18 @@ export function emptyLimiters(options: EmptyLimitersOptions = {}) {
     });
 }
 export interface EnsureInitializedArguments {
-    account: RawTransactionArgument<string>;
+    perTxMax: RawTransactionArgument<number | bigint>;
+    monthlyMax: RawTransactionArgument<number | bigint>;
+    frequencyMinMs: RawTransactionArgument<number | bigint>;
     limiters: TransactionArgument;
 }
 export interface EnsureInitializedOptions {
     package?: string;
     arguments: EnsureInitializedArguments | [
-        account: RawTransactionArgument<string>,
+        perTxMax: RawTransactionArgument<number | bigint>,
+        monthlyMax: RawTransactionArgument<number | bigint>,
+        frequencyMinMs: RawTransactionArgument<number | bigint>,
         limiters: TransactionArgument
-    ];
-    typeArguments: [
-        string
     ];
 }
 /**
@@ -135,17 +137,18 @@ export interface EnsureInitializedOptions {
 export function ensureInitialized(options: EnsureInitializedOptions) {
     const packageAddress = options.package ?? '@local-pkg/subscriptions';
     const argumentsTypes = [
-        null,
+        'u64',
+        'u64',
+        'u64',
         null,
         '0x2::clock::Clock'
     ] satisfies (string | null)[];
-    const parameterNames = ["account", "limiters"];
+    const parameterNames = ["perTxMax", "monthlyMax", "frequencyMinMs", "limiters"];
     return (tx: Transaction) => tx.moveCall({
         package: packageAddress,
         module: 'policies',
         function: 'ensure_initialized',
         arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
-        typeArguments: options.typeArguments
     });
 }
 export interface FailurePerTxArguments {
@@ -322,19 +325,24 @@ export function failureAmountAvailable(options: FailureAmountAvailableOptions) {
     });
 }
 export interface EvaluateArguments {
-    account: RawTransactionArgument<string>;
+    perTxMax: RawTransactionArgument<number | bigint>;
+    monthlyMax: RawTransactionArgument<number | bigint>;
+    minBalance: RawTransactionArgument<number | bigint>;
+    frequencyMinMs: RawTransactionArgument<number | bigint>;
+    balance: RawTransactionArgument<number | bigint>;
     limiters: TransactionArgument;
     amount: RawTransactionArgument<number | bigint>;
 }
 export interface EvaluateOptions {
     package?: string;
     arguments: EvaluateArguments | [
-        account: RawTransactionArgument<string>,
+        perTxMax: RawTransactionArgument<number | bigint>,
+        monthlyMax: RawTransactionArgument<number | bigint>,
+        minBalance: RawTransactionArgument<number | bigint>,
+        frequencyMinMs: RawTransactionArgument<number | bigint>,
+        balance: RawTransactionArgument<number | bigint>,
         limiters: TransactionArgument,
         amount: RawTransactionArgument<number | bigint>
-    ];
-    typeArguments: [
-        string
     ];
 }
 /**
@@ -354,26 +362,33 @@ export interface EvaluateOptions {
  * Returns `(allowed, failures)`. The caller (typically `payment.move`) is
  * responsible for asserting `allowed` before proceeding to the money-moving path.
  *
- * Note: `min_balance` policy is no longer enforced at evaluation time since the
- * subscriber's address balance is not accessible in the address-balance model.
- * Insufficient balance failures are surfaced by the withdrawal/redeem operations
- * at payment time.
+ * `per_tx_max`/`monthly_max`/`min_balance`/`frequency_min_ms` are the account's
+ * `PolicySet` fields, and `balance` is its live headroom (smallest unit of its
+ * coin type) — all passed by value rather than via a `&SubscriptionAccount<T>`
+ * reference, since `payment.move` also needs a `&mut` borrow of the account's
+ * embedded `PolicyLimiters` in the same call, and Move (like Rust) won't allow an
+ * immutable and mutable borrow of the same account to be live in one call's
+ * argument list. Callers extract these values first (cheap reads), then pass
+ * `account::limiters_mut(account)`.
  */
 export function evaluate(options: EvaluateOptions) {
     const packageAddress = options.package ?? '@local-pkg/subscriptions';
     const argumentsTypes = [
-        null,
+        'u64',
+        'u64',
+        'u64',
+        'u64',
+        'u64',
         null,
         'u64',
         '0x2::clock::Clock'
     ] satisfies (string | null)[];
-    const parameterNames = ["account", "limiters", "amount"];
+    const parameterNames = ["perTxMax", "monthlyMax", "minBalance", "frequencyMinMs", "balance", "limiters", "amount"];
     return (tx: Transaction) => tx.moveCall({
         package: packageAddress,
         module: 'policies',
         function: 'evaluate',
         arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
-        typeArguments: options.typeArguments
     });
 }
 export interface LimitersPerTxArguments {
