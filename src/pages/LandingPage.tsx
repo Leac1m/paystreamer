@@ -57,7 +57,7 @@ export default function LandingPage() {
                 <div className="inline-flex items-center gap-2 glass-card px-4 py-2 mb-4 border border-white/10">
                   <Sparkles className="h-4 w-4 text-accent-primary animate-pulse" />
                   <span className="text-sm text-text-secondary font-medium">
-                    Powering recurring monetization for next-generation Web3 consumer apps
+                    Built for recurring payments in Web3 consumer apps
                   </span>
                 </div>
 
@@ -173,7 +173,7 @@ export default function LandingPage() {
                 Ready to scale your recurring revenue on <span className="gradient-text">Web3?</span>
               </h2>
               <p className="text-text-secondary text-lg mb-10 max-w-2xl mx-auto">
-                Join the leading platforms powering their subscriptions with Sui's trustless infrastructure.
+                PayStreamer is live on Sui testnet today. Explore the portal or read the docs to see how it works before mainnet.
               </p>
 
               <div className="flex flex-col sm:flex-row gap-4 justify-center mb-12">

@@ -36,7 +36,7 @@ export default function EndUserExperience() {
             The Problem
           </span>
           <h2 className="text-3xl sm:text-4xl lg:text-5xl font-bold text-white mb-4">
-            Why Platform Operators Choose <span className="gradient-text">PayStreamer</span>
+            Why Platform Operators Need <span className="gradient-text">PayStreamer</span>
           </h2>
           <p className="text-text-secondary text-lg max-w-2xl mx-auto">
             Running a Web3 platform means billing users without the tools that make billing work. PayStreamer fixes that.

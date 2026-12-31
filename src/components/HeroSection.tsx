@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { ArrowRight, CheckCircle, Zap, Shield, Sparkles } from 'lucide-react';
 import { Button } from './ui/button';
+import { DEMO_PLATFORM_ID } from '@paystreamer/sdk';
 
 export default function HeroSection() {
   const [mounted, setMounted] = useState(false);
@@ -67,7 +68,7 @@ export default function HeroSection() {
 
             <div className="mb-12">
               <a
-                href="https://portal.usepaystreamer.xyz/subscribe/0x6db491b67eb3cae7e25699a4bd52aad263c06223e86117bdb8acca91bf4bedce"
+                href={`https://app.usepaystreamer.xyz/subscribe/${DEMO_PLATFORM_ID}`}
                 className="group inline-flex items-center gap-2 text-text-secondary hover:text-white transition-colors text-sm font-medium"
               >
                 <Sparkles size={16} className="text-accent-primary group-hover:text-accent-secondary transition-colors" />
@@ -112,18 +113,18 @@ export default function HeroSection() {
                     <Shield size={20} className="text-white" />
                   </div>
                   <div>
-                    <div className="text-sm font-medium text-white">Your Platform Treasury</div>
+                    <div className="text-sm font-medium text-white">Example Platform Treasury</div>
                     <div className="text-xs text-text-secondary font-mono">0x4a9b...2f1c</div>
                   </div>
                 </div>
-                <span className="px-3 py-1 rounded-full bg-accent-success/20 text-accent-success text-xs font-medium">
-                  Verified
+                <span className="px-3 py-1 rounded-full bg-accent-warning/20 text-accent-warning text-xs font-medium whitespace-nowrap">
+                  Sample data
                 </span>
               </div>
 
               {/* Balance */}
               <div className="bg-black/40 rounded-xl p-4 mb-6">
-                <div className="text-sm text-text-secondary mb-2">Total Revenue</div>
+                <div className="text-sm text-text-secondary mb-2">Total Revenue (sample)</div>
                 <div className="text-3xl font-bold text-white mb-1">$45,250.00</div>
                 <div className="text-sm text-text-secondary">USDC on Sui</div>
               </div>
@@ -151,7 +152,7 @@ export default function HeroSection() {
                         </div>
                         <div>
                           <div className="text-sm font-medium text-white">Pro Tier Billing</div>
-                          <div className="text-xs text-text-secondary">1,240 users</div>
+                          <div className="text-xs text-text-secondary">1,240 sample users</div>
                         </div>
                       </div>
                       <span className="text-xs text-text-secondary text-accent-success">+$12,400</span>
@@ -162,7 +163,7 @@ export default function HeroSection() {
 
               {/* Subscriptions List */}
               <div className="mt-6 pt-6 border-t border-white/10">
-                <div className="text-sm text-text-secondary mb-3">Recent Subscribers</div>
+                <div className="text-sm text-text-secondary mb-3">Recent Subscribers (sample)</div>
                 {[
                   { name: '0x8f...3d', tier: 'Pro Tier', amount: '+$10.00', color: 'var(--color-accent-success)' },
                   { name: '0x1a...9c', tier: 'Basic Tier', amount: '+$5.00', color: 'var(--color-accent-success)' },
