@@ -51,7 +51,7 @@ export default function SecuritySection() {
 
                 {/* Balance */}
                 <div className="bg-accent-success/10 border border-accent-success/30 rounded-lg p-4 mb-4">
-                  <div className="text-sm text-accent-success mb-1">Balance</div>
+                  <div className="text-sm text-accent-success mb-1">Balance (sample)</div>
                   <div className="text-2xl font-bold text-white">$1,250.00 USDC</div>
                 </div>
 
