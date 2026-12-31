@@ -1,6 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate, useParams } from "react-router-dom";
 import LandingPage from "./pages/LandingPage";
-import { ExplorePage } from "./pages/ExplorePage";
 import PricingPage from "./pages/PricingPage";
 
 // Behind the local Caddy proxy (docker-compose's `caddy` service + Caddyfile),
@@ -17,7 +16,8 @@ function resolveDevRedirectBase(subdomain: string, rawPort: number): string {
 
 function PortalRedirect() {
   const portalBase = import.meta.env.DEV ? resolveDevRedirectBase("app", 5177) : "https://app.usepaystreamer.xyz";
-  window.location.href = `${portalBase}${window.location.pathname}`;
+  // replace() keeps the redirect out of history, so the Back button works.
+  window.location.replace(`${portalBase}${window.location.pathname}`);
   return null;
 }
 
@@ -38,7 +38,7 @@ export default function Router() {
         <Route path="/platforms/*" element={<PortalRedirect />} />
         
         <Route path="/subscribe/:platformId" element={<CheckoutRedirect />} />
-        <Route path="/explore" element={<ExplorePage />} />
+        <Route path="/explore" element={<PortalRedirect />} />
         <Route path="/pricing" element={<PricingPage />} />
 
         {/* Catch-all route for 404s */}
